@@ -108,6 +108,17 @@ install:
             Write-Host -ForegroundColor Red "sqlcmd is required to configure SQL Server monitoring. Install the sqlcmd utility (https://learn.microsoft.com/sql/tools/sqlcmd/sqlcmd-utility) and re-run this recipe."
             exit 16
           }
+
+          # The collector's MSI starts the service with its default config, which opens
+          # an internal telemetry endpoint on port 8888. If another process holds it,
+          # the service fails to start and the MSI rolls back (error 1603).
+          $listener = Get-NetTCPConnection -LocalPort 8888 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($listener) {
+            $owner = Get-Process -Id $listener.OwningProcess -ErrorAction SilentlyContinue
+            $ownerName = if ($owner) { $owner.ProcessName } else { "an unknown process" }
+            Write-Host -ForegroundColor Red "Port 8888 is already in use by $ownerName (PID $($listener.OwningProcess)). The NRDOT Collector needs it for its internal telemetry when the service starts during install, and the install is rolled back (MSI error 1603) if it is taken. Stop that process until the install finishes, then re-run this recipe."
+            exit 1
+          }
           PS1EOF
           powershell -NoProfile -ExecutionPolicy Bypass -File "$NR_SCRIPT"
 
