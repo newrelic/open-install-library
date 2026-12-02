@@ -130,6 +130,21 @@ install:
             echo "Please connect to this host using SSH agent forwarding: ssh -A <user>@<this-host-ip>" >&2
             exit 131
           fi
+        - |
+          # The collector package starts its service during install with the default config,
+          # which opens an internal telemetry endpoint on port 8888. If another process holds
+          # it, the service fails to start and the package install fails. Skipped when the
+          # collector is already installed, because it may be the one holding the port.
+          if ! rpm -q nrdot-collector > /dev/null 2>&1; then
+            if command -v ss > /dev/null 2>&1; then
+              PORT_LINE=$(ss -ltnp 2>/dev/null | awk '$4 ~ /:8888$/ { print; exit }')
+              if [ -n "$PORT_LINE" ]; then
+                OWNER=$(printf '%s' "$PORT_LINE" | sed -n 's/.*users:(("\([^"]*\)",pid=\([0-9]*\).*/\1 (PID \2)/p')
+                echo "Port 8888 is already in use by ${OWNER:-an unknown process}. The NRDOT Collector needs it for its internal telemetry when the service starts during install, and the install fails if it is taken. Stop that process until the install finishes, then re-run this recipe." >&2
+                exit 1
+              fi
+            fi
+          fi
 
     parse_instances:
       cmds:
@@ -141,10 +156,34 @@ install:
 
           rm -f "$INSTANCES_TSV" "$SKIP_FILE"
 
-          if [ ! -f "$INSTANCES_FILE" ]; then
-            echo "Instances file not found: $INSTANCES_FILE" >&2
-            exit 131
-          fi
+          # Exit 1 (not 131) for bad input files: the CLI reports 131 as "unsupported".
+          check_input_file() {
+            if [ -z "$1" ]; then
+              echo "$2 file path was not provided." >&2
+              exit 1
+            fi
+            if [ -d "$1" ]; then
+              echo "$2 path is a directory, not a file: $1. Provide the full path to the file." >&2
+              exit 1
+            fi
+            if [ ! -e "$1" ]; then
+              echo "$2 file not found: $1" >&2
+              exit 1
+            fi
+            if [ ! -f "$1" ]; then
+              echo "$2 path is not a regular file: $1" >&2
+              exit 1
+            fi
+            if [ ! -r "$1" ]; then
+              echo "Cannot read $2 file: $1. Check that the file permissions allow the current user to read it." >&2
+              exit 1
+            fi
+            if [ ! -s "$1" ]; then
+              echo "$2 file is empty: $1" >&2
+              exit 1
+            fi
+          }
+          check_input_file "$INSTANCES_FILE" "Instances"
 
           # Unlike other NRDOT database recipes, the secrets file here is optional -
           # there is no required admin password (the grant step authenticates via SSH +
@@ -156,7 +195,7 @@ install:
               if [ "$GROUP_OTHER_BITS" != "00" ]; then
                 echo "$SECRETS_FILE is readable by group/other (permissions: $SECRETS_PERMS) - refusing to proceed." >&2
                 echo "Run: chmod 600 $SECRETS_FILE" >&2
-                exit 131
+                exit 1
               fi
             fi
             # Parse KEY=VALUE pairs without executing the file as shell script
@@ -190,7 +229,7 @@ install:
           INSTANCE_COUNT=$(wc -l < "$INSTANCES_TSV" | tr -d ' ')
           if [ "$INSTANCE_COUNT" -eq 0 ]; then
             echo "No instances found in $INSTANCES_FILE" >&2
-            exit 131
+            exit 1
           fi
           echo "Found $INSTANCE_COUNT Oracle instance(s) in $INSTANCES_FILE"
 
@@ -254,13 +293,22 @@ install:
             echo "Instance ${i} (${HOST}): Oracle Database major version ${MAJOR_VERSION} detected - supported."
           done < "$INSTANCES_TSV"
 
+          # Fail before installing anything if no instance can be monitored.
+          TOTAL_INSTANCES=$(wc -l < "$INSTANCES_TSV" | tr -d ' ')
+          SKIPPED_INSTANCES=$(cut -d: -f1 "$SKIP_FILE" 2>/dev/null | sort -u | wc -l | tr -d ' ')
+          if [ "$SKIPPED_INSTANCES" -ge "$TOTAL_INSTANCES" ]; then
+            echo "No Oracle instance can be monitored. Skipped instances:" >&2
+            sed 's/^/  /' "$SKIP_FILE" >&2
+            exit 1
+          fi
+
     install_nrdot:
       cmds:
         - |
           COLLECTOR_DISTRO="nrdot-collector"
 
           if rpm -q "$COLLECTOR_DISTRO" > /dev/null 2>&1; then
-            echo "NRDOT Collector is already installed."
+            echo "NRDOT Collector is already installed. Nothing was changed on this host."
             echo ""
             echo "Please follow the steps below to complete the setup:"
             echo ""
@@ -274,7 +322,8 @@ install:
             echo "  3. After making the above changes, restart the NRDOT Collector:"
             echo "     sudo systemctl restart nrdot-collector"
             echo ""
-            exit 131
+            # Exit 1 (not 131) so the CLI does not label this host "unsupported".
+            exit 1
           fi
 
           COLLECTOR_VERSION=$(curl -sf "https://api.github.com/repos/newrelic/nrdot-collector-releases/releases/latest" | grep '"tag_name":' | awk -F'"' '{print $4}')
