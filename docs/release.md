@@ -1,14 +1,11 @@
-# Generating New Release
+# Generating a new release
 
-Release generation is handled via the [release workflow](../.github/workflows/release.yml) whenever a tag is pushed.
-
-```bash
-# Example command - note prefixing version with 'v'
-git tag v${version} && git push origin v${version}
-
-
-# Full Example
-git tag v0.17-alpha && git push origin v0.17-alpha
-```
+Releases of this repository are not created by pushing a tag by hand. They are created by the
+**Release: Orchestrate (OIL → CLI)** workflow in
+[newrelic/newrelic-cli](https://github.com/newrelic/newrelic-cli/actions/workflows/release-orchestrate.yml);
+run it with "Include Open Install Library release" checked. It creates the GitHub Release with
+`recipes.zip` and its `recipes.zip.sha256`, tags this repository, and the publish workflow in
+that repository uploads the files to S3 with short-lived credentials. The release version is the
+CLI version.
 
 After a release is published, the recipe service will pick up the change the next time it refreshes the cache.
