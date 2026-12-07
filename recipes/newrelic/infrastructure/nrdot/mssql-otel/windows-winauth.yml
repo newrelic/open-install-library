@@ -118,6 +118,17 @@ install:
             Write-Host -ForegroundColor Red "sqlcmd is required to configure SQL Server monitoring. Install the sqlcmd utility (https://learn.microsoft.com/sql/tools/sqlcmd/sqlcmd-utility) and re-run this recipe."
             exit 16
           }
+
+          # The collector's MSI starts the service with its default config, which opens
+          # an internal telemetry endpoint on port 8888. If another process holds it,
+          # the service fails to start and the MSI rolls back (error 1603).
+          $listener = Get-NetTCPConnection -LocalPort 8888 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($listener) {
+            $owner = Get-Process -Id $listener.OwningProcess -ErrorAction SilentlyContinue
+            $ownerName = if ($owner) { $owner.ProcessName } else { "an unknown process" }
+            Write-Host -ForegroundColor Red "Port 8888 is already in use by $ownerName (PID $($listener.OwningProcess)). The NRDOT Collector needs it for its internal telemetry when the service starts during install, and the install is rolled back (MSI error 1603) if it is taken. Stop that process until the install finishes, then re-run this recipe."
+            exit 1
+          }
           PS1EOF
           powershell -NoProfile -ExecutionPolicy Bypass -File "$NR_SCRIPT"
 
@@ -183,10 +194,39 @@ install:
 
           Remove-Item $instancesJsonPath, $skipJsonPath, $warnJsonPath -ErrorAction SilentlyContinue
 
-          if ([string]::IsNullOrWhiteSpace($instancesFile) -or -not (Test-Path $instancesFile)) {
-            Write-Host -ForegroundColor Red "Instances file not found: $instancesFile"
-            exit 131
+          # Exit 1 (not 131) for bad input files: the CLI reports 131 as "unsupported".
+          function Read-InputFile($path, $label) {
+            if ([string]::IsNullOrWhiteSpace($path)) {
+              Write-Host -ForegroundColor Red "$label file path was not provided."
+              exit 1
+            }
+            $parent = Split-Path -Path $path -Parent
+            if ($parent -and -not (Test-Path -Path $parent -PathType Container)) {
+              Write-Host -ForegroundColor Red "$label file folder not found: $parent (from path $path)"
+              exit 1
+            }
+            if (-not (Test-Path -Path $path)) {
+              Write-Host -ForegroundColor Red "$label file not found: $path"
+              exit 1
+            }
+            if (-not (Test-Path -Path $path -PathType Leaf)) {
+              Write-Host -ForegroundColor Red "$label path is a directory, not a file: $path. Provide the full path to the file."
+              exit 1
+            }
+            try {
+              $content = @(Get-Content -Path $path -ErrorAction Stop)
+            } catch {
+              Write-Host -ForegroundColor Red "Cannot read $label file ${path}: $($_.Exception.Message) Check that the file permissions allow the current user to read it."
+              exit 1
+            }
+            if (-not ($content | Where-Object { $_.Trim() })) {
+              Write-Host -ForegroundColor Red "$label file is empty: $path"
+              exit 1
+            }
+            return $content
           }
+
+          $instancesLines = Read-InputFile $instancesFile "Instances"
 
           # Parses the fixed 2-key-per-item shape documented in preInstall.info
           # (host, port) - not a general-purpose YAML parser.
@@ -194,7 +234,7 @@ install:
 
           $instances = @()
           $current = $null
-          foreach ($line in (Get-Content $instancesFile)) {
+          foreach ($line in $instancesLines) {
             if ($line -match '^\s*-\s*host:(.*)$') {
               if ($current) { $instances += [PSCustomObject]$current }
               $current = @{ host = (Get-Value $matches[1]); port = $null }
@@ -206,7 +246,7 @@ install:
 
           if ($instances.Count -eq 0) {
             Write-Host -ForegroundColor Red "No instances found in $instancesFile"
-            exit 131
+            exit 1
           }
           Write-Host "Found $($instances.Count) MSSQL instance(s) in $instancesFile"
 
@@ -329,7 +369,7 @@ install:
           $ExistingService = Get-Service -Name $CollectorService -ErrorAction SilentlyContinue
 
           if ($ExistingService) {
-            Write-Host -ForegroundColor Yellow "NRDOT Collector is already installed."
+            Write-Host -ForegroundColor Yellow "NRDOT Collector is already installed. Nothing was changed on this host."
             Write-Host ""
             Write-Host "Please follow the steps below to complete the setup:"
             Write-Host ""
@@ -343,7 +383,8 @@ install:
             Write-Host "  3. After making the above changes, restart the NRDOT Collector:"
             Write-Host "     net stop nrdot-collector; net start nrdot-collector"
             Write-Host ""
-            exit 131
+            # Exit 1 (not 131) so the CLI doesn't label this host "unsupported".
+            exit 1
           }
 
           Write-Host "Installing nrdot-collector version: $LatestVersion"
