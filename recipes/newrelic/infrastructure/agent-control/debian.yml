@@ -181,8 +181,9 @@ install:
         - |
           # Get latest definitions and skip any failure because of deprecation
           OPTIONS="-o DPkg::Lock::Timeout=60 -o Acquire::Check-Valid-Until=false"
-          if [ ! -z "$HTTPS_PROXY" ]; then
-            OPTIONS="$OPTIONS -o Acquire::Http::Proxy={{.HTTPS_PROXY}}"
+          PX="${HTTPS_PROXY:-$https_proxy}"
+          if [ ! -z "$PX" ]; then
+            OPTIONS="$OPTIONS -o Acquire::Http::Proxy=$PX"
           fi
           apt-get $OPTIONS update -yq
       silent: true
@@ -194,8 +195,9 @@ install:
         - |
           if [ {{.HAS_GPG}} -eq 0 ] ; then
             OPTIONS="-o DPkg::Lock::Timeout=60"
-            if [ ! -z "$HTTPS_PROXY" ]; then
-              OPTIONS="$OPTIONS -o Acquire::Http::Proxy={{.HTTPS_PROXY}}"
+            PX="${HTTPS_PROXY:-$https_proxy}"
+            if [ ! -z "$PX" ]; then
+              OPTIONS="$OPTIONS -o Acquire::Http::Proxy=$PX"
             fi
             apt-get $OPTIONS install gnupg2 -y
           fi
@@ -207,7 +209,17 @@ install:
       cmds:
         - |
           mkdir -p /etc/apt/keyrings
-          curl -s {{.NEW_RELIC_DOWNLOAD_URL}}infrastructure_agent/keys/newrelic_apt_key_current.gpg | gpg --dearmor --batch --yes -o /etc/apt/keyrings/newrelic-infra.gpg
+          NR_DIR=/run/newrelic-agent-control-install
+          mkdir -p "$NR_DIR"
+          KEY_FILE=$NR_DIR/newrelic_apt_key_current.gpg
+          if ! curl -fsS {{.NEW_RELIC_DOWNLOAD_URL}}infrastructure_agent/keys/newrelic_apt_key_current.gpg -o "$KEY_FILE" 2> "$NR_DIR/key.err"; then
+            echo "Could not download the New Relic repository key: $(tr '\n' ' ' < "$NR_DIR/key.err" | cut -c1-200)" >&2
+            exit 42
+          fi
+          if ! gpg --dearmor --batch --yes -o /etc/apt/keyrings/newrelic-infra.gpg < "$KEY_FILE"; then
+            echo "The New Relic repository key that was downloaded is not a valid key. A proxy may have returned an error page instead of the key." >&2
+            exit 42
+          fi
       silent: true
 
     add_nr_source:
@@ -236,8 +248,9 @@ install:
         - |
           # Get latest definitions and skip any failure because of deprecation
           OPTIONS="-o DPkg::Lock::Timeout=60 -o Acquire::Check-Valid-Until=false"
-          if [ ! -z "$HTTPS_PROXY" ]; then
-            OPTIONS="$OPTIONS -o Acquire::Http::Proxy={{.HTTPS_PROXY}}"
+          PX="${HTTPS_PROXY:-$https_proxy}"
+          if [ ! -z "$PX" ]; then
+            OPTIONS="$OPTIONS -o Acquire::Http::Proxy=$PX"
           fi
           apt-get $OPTIONS update -yq
       # apt will return an error if fails to update any of its sources. Ignore these errors and let the "install_infra" task fail. Just to trigger the pipeline
@@ -247,8 +260,9 @@ install:
       cmds:
         - |
           OPTIONS="-o DPkg::Lock::Timeout=60"
-          if [ ! -z "$HTTPS_PROXY" ]; then
-            OPTIONS="$OPTIONS -o Acquire::Http::Proxy={{.HTTPS_PROXY}}"
+          PX="${HTTPS_PROXY:-$https_proxy}"
+          if [ ! -z "$PX" ]; then
+            OPTIONS="$OPTIONS -o Acquire::Http::Proxy=$PX"
           fi
           apt-get $OPTIONS install newrelic-agent-control={{.NEW_RELIC_AGENT_VERSION}} -y -qq
           # Check the exit status of the previous command
@@ -290,6 +304,25 @@ install:
               --newrelic-license-key {{.NEW_RELIC_LICENSE_KEY}} \
               --env-vars-file-path /etc/newrelic-agent-control/environment_variables.yaml $AC_PROXY_ARGS
           else
+            # Connectivity check. Only an unreachable endpoint (exit 75) stops the installation, if the check
+            # cannot be run (for example an older cli without the command) it is skipped
+            if [ "{{.NEW_RELIC_AGENT_CONTROL_SKIP_CONNECTIVITY_CHECK}}" != "true" ]; then
+              # The check does not take the proxy CA options, the CA must be in the system trust store
+              AC_CHECK_ARGS="--region {{.NEW_RELIC_REGION}} --proxy-url={{.NEW_RELIC_AGENT_CONTROL_PROXY_URL}} --ignore-system-proxy={{.NEW_RELIC_AGENT_CONTROL_PROXY_IGNORE_SYSTEM}}"
+              # The identity creation endpoint is only needed when the identity is not provisioned yet
+              if [ -z "{{.NEW_RELIC_AUTH_PROVISIONED_CLIENT_ID}}" ]; then
+                AC_CHECK_ARGS="$AC_CHECK_ARGS --check-identity-creation"
+              fi
+              AC_CHECK_OUT=$(newrelic-agent-control-cli check-connectivity $AC_CHECK_ARGS 2>&1) && AC_CHECK_RC=0 || AC_CHECK_RC=$?
+              if [ $AC_CHECK_RC -eq 0 ] || [ $AC_CHECK_RC -eq 75 ]; then
+                echo "$AC_CHECK_OUT" >&2
+              else
+                echo "The connectivity check could not be run (exit code $AC_CHECK_RC), continuing without it" >&2
+              fi
+              if [ $AC_CHECK_RC -eq 75 ]; then
+                exit 75
+              fi
+            fi
             if [ -z "{{ .NEW_RELIC_AUTH_PRIVATE_KEY_PATH }}" ]; then
               mkdir -p /etc/newrelic-agent-control/keys
               AC_AUTH_PRIVATE_KEY_PATH="/etc/newrelic-agent-control/keys/agent-control-identity.key"
@@ -370,3 +403,4 @@ install:
       cmds:
         - |
           echo "⚙️  New Relic Agent Control configuration file can be found in /etc/newrelic-agent-control/local-data/agent-control/local_config.yaml"
+          rm -rf /run/newrelic-agent-control-install
