@@ -261,6 +261,11 @@ install:
           LOG_FILE_PATH="${NEW_RELIC_LOG_FILE_PATH:-/var/log/newrelic-ebpf-agent}"
 
           # Create the YAML configuration file
+          # Create the file readable by root only: it holds the license key. A file that already
+          # exists keeps its mode, so existing installs are not changed.
+          if [ ! -e "$CONFIG_FILE" ]; then
+            touch "$CONFIG_FILE" && chmod 600 "$CONFIG_FILE" || log_error_and_exit "Failed to create $CONFIG_FILE."
+          fi
           tee "$CONFIG_FILE" > /dev/null << EOS
           # eBPF Agent Configuration File (YAML format)
           # Documentation: https://github.com/newrelic/newrelic-ebpf-agent
@@ -426,7 +431,7 @@ install:
               # -- Enable log collection from entities matching the filters below
               enabled: ${APPLICATION_LOG_REPORTING_ENABLED:-true}
               # -- Regex to match log file path to include for entity log reporting and by default STD streams are included.
-              fileRegex: ".*.log$"
+              fileRegex: '.*\.log$'
               # -- Regex to match entity names to keep logs from stdout and stderr
               # By default forwards logs for all entities
               keepStdStreamEntityRegex: ".*"
@@ -437,6 +442,56 @@ install:
               logLevelThreshold: "${APPLICATION_LOG_LEVEL_THRESHOLD:-INFO}"
               # -- Application log events are collected up to the configured amount. Afterwards, events are sampled to maintain an even distribution across the harvest cycle. Default is 10000. Setting to 0 will disable.
               maxSamplesPerMinute: 10000
+
+            # -- Receive logs over TCP/UDP/HTTP without a separate collector (e.g., OTel, Fluent Bit).
+            # Address formats: ":<port>" (all interfaces), "<name>:<port>" (DNS/Kubernetes Service, resolved at start), or "<ip>:<port>" (that IP only).
+            # TCP/HTTP support optional TLS (\`certFile\` + \`keyFile\`); add \`clientCAFile\` for mTLS. UDP has no TLS.
+            tcpLogReporting:
+              # -- Enable the TCP log listeners. A connection idle for 60 s is closed; the idle timer restarts only
+              # after each 64 bytes received, so a sender that writes less than that per minute (e.g. a heartbeat) is disconnected and must reconnect.
+              enabled: false
+              # -- Max concurrent TCP connections, shared by all TCP addresses. At the cap, a new connection is accepted
+              # and the stalest one is closed.
+              maxConnections: 256
+              addresses: []
+              # - address: ":5170"     # binds to all addresses for fluentbit
+              # - address: ":6514"     # binds to all addresses for coralogix
+              # - address: "<IP>/<ServiceName>/<DNS>:<port>"    # If the listener is deployment at the specific IP/ServiceName/Domain
+              # - address: ":<port>"     # with TLS on
+              #   tls:
+              #     enabled: true
+              #     certFile: /etc/nr-ebpf/tls/syslog.crt
+              #     keyFile: /etc/nr-ebpf/tls/syslog.key
+              #     clientCAFile: /etc/nr-ebpf/tls/ca.crt   # optional: require client certificates (mTLS)
+            httpLogReporting:
+              # -- Enable the HTTP log listeners. Extracts the log payload from the body of any HTTP/1.x request that has a
+              # Content-Length; chunked Transfer-Encoding is unsupported. Address binding, TLS, and idle timeouts match TCP behavior.
+              enabled: false
+              # -- Max concurrent HTTP connections, shared by all HTTP addresses, separate from the TCP cap.
+              # At the cap, a new connection is accepted and the stalest one is closed.
+              maxConnections: 256
+              addresses: []
+              # - address: ":80"     # binds to all addresses for fluentbit
+              # - address: "<IP>/<ServiceName>/<DNS>:<port>"    # If the listener is deployment at the specific IP/ServiceName/Domain
+              # - address: ":<port>"     # with TLS on
+              #   tls:
+              #     enabled: true
+              #     certFile: /etc/nr-ebpf/tls/syslog.crt
+              #     keyFile: /etc/nr-ebpf/tls/syslog.key
+              #     clientCAFile: /etc/nr-ebpf/tls/ca.crt   # optional: require client certificates (mTLS)
+            udpLogReporting:
+              # -- Enable the UDP log listeners. Binds one connectionless socket per address with no concurrency limit, discarding datagrams upon receipt.
+              enabled: false
+              addresses: []
+              # - address: ":5170"     # binds to all addresses for fluentbit
+              # - address: ":5140"     # binds to all addresses for corologics
+
+            # -- Capture logs written to the local syslog socket.
+            syslogLogReporting:
+              enabled: false
+            # -- Capture logs written to the systemd journal.
+            journaldLogReporting:
+              enabled: false
 
           # -- The source connectors (and data export scripts) to enable.
           # Note that socket_tracer tracks http, mysql, redis, mongodb, amqp, cassandra, dns, and postgresql
