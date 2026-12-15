@@ -173,8 +173,8 @@ install:
     install_agent_control:
       cmds:
         - |
-          NR_DIR=/run/newrelic-agent-control-install
-          mkdir -p "$NR_DIR"
+          NR_DIR=$(mktemp -d)
+          trap 'rm -rf "$NR_DIR"' EXIT
           if [ "{{.AMAZON_LINUX_VERSION}}" != "2" ] && [ "{{.AMAZON_LINUX_VERSION}}" != "2023" ] ; then
             AGENT_CONTROL_REPO_URL=$(echo -n "{{.NEW_RELIC_DOWNLOAD_URL}}preview/linux/yum/{{.REPO_DIR}}/{{.DISTRO_VERSION}}/{{.ARCH}}/newrelic-infra.repo")
             INFRA_REPO_URL=$(echo -n "{{.NEW_RELIC_DOWNLOAD_URL}}infrastructure_agent/linux/yum/{{.REPO_DIR}}/{{.DISTRO_VERSION}}/{{.ARCH}}/newrelic-infra.repo")
@@ -242,18 +242,18 @@ install:
             # cannot be run (for example an older cli without the command) it is skipped
             if [ "{{.NEW_RELIC_AGENT_CONTROL_SKIP_CONNECTIVITY_CHECK}}" != "true" ]; then
               # The check does not take the proxy CA options, the CA must be in the system trust store
-              AC_CHECK_ARGS="--region {{.NEW_RELIC_REGION}} --proxy-url={{.NEW_RELIC_AGENT_CONTROL_PROXY_URL}} --ignore-system-proxy={{.NEW_RELIC_AGENT_CONTROL_PROXY_IGNORE_SYSTEM}}"
+              CONNECTIVITY_ARGS="--region {{.NEW_RELIC_REGION}} --proxy-url={{.NEW_RELIC_AGENT_CONTROL_PROXY_URL}} --ignore-system-proxy={{.NEW_RELIC_AGENT_CONTROL_PROXY_IGNORE_SYSTEM}}"
               # The identity creation endpoint is only needed when the identity is not provisioned yet
               if [ -z "{{.NEW_RELIC_AUTH_PROVISIONED_CLIENT_ID}}" ]; then
-                AC_CHECK_ARGS="$AC_CHECK_ARGS --check-identity-creation"
+                CONNECTIVITY_ARGS="$CONNECTIVITY_ARGS --check-identity-creation"
               fi
-              AC_CHECK_OUT=$(newrelic-agent-control-cli check-connectivity $AC_CHECK_ARGS 2>&1) && AC_CHECK_RC=0 || AC_CHECK_RC=$?
-              if [ $AC_CHECK_RC -eq 0 ] || [ $AC_CHECK_RC -eq 75 ]; then
-                echo "$AC_CHECK_OUT" >&2
+              CONNECTIVITY_OUTPUT=$(newrelic-agent-control-cli check-connectivity $CONNECTIVITY_ARGS 2>&1) && CONNECTIVITY_EXIT_CODE=0 || CONNECTIVITY_EXIT_CODE=$?
+              if [ $CONNECTIVITY_EXIT_CODE -eq 0 ] || [ $CONNECTIVITY_EXIT_CODE -eq 75 ]; then
+                echo "$CONNECTIVITY_OUTPUT" >&2
               else
-                echo "The connectivity check could not be run (exit code $AC_CHECK_RC), continuing without it" >&2
+                echo "The connectivity check could not be run (exit code $CONNECTIVITY_EXIT_CODE), continuing without it" >&2
               fi
-              if [ $AC_CHECK_RC -eq 75 ]; then
+              if [ $CONNECTIVITY_EXIT_CODE -eq 75 ]; then
                 exit 75
               fi
             fi
@@ -337,4 +337,3 @@ install:
       cmds:
         - |
           echo "⚙️  New Relic Agent Control configuration file can be found in /etc/newrelic-agent-control/local-data/agent-control/local_config.yaml"
-          rm -rf /run/newrelic-agent-control-install
