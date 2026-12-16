@@ -369,9 +369,11 @@ install:
           '
         - echo "New Relic .NET Agent installed"
 
-    # Edits newrelic.config: clears existing <application> entries, points at the staging collector
+    # Edits newrelic.config: removes the MSI's default app name, points at the staging collector
     # if NEW_RELIC_REGION is STAGING, adds proxy settings from HTTPS_PROXY, enables application logging
-    # and log forwarding, and adds NEW_RELIC_CLI_TAGS as labels. Exits 136 on failure.
+    # and log forwarding unless the file already sets them, and merges NEW_RELIC_CLI_TAGS into labels.
+    # The MSI keeps an existing newrelic.config, so on a rerun this edits the customer's file: settings
+    # the customer made are kept, and a timestamped backup is saved before any change. Exits 136 on failure.
     configure:
       cmds:
         - |
@@ -382,9 +384,25 @@ install:
           $xdoc = New-Object System.Xml.XmlDocument
           $xdoc.PreserveWhitespace = $true
           $xdoc.Load($file)
-          if ($xdoc.GetElementsByTagName("application")[0].HasChildNodes) {
-            $xdoc.configuration.application.RemoveAll()
+          $originalXml = $xdoc.OuterXml
+          $ns = New-Object System.Xml.XmlNamespaceManager($xdoc.NameTable)
+          $ns.AddNamespace("nr", "urn:newrelic-config")
+
+          # Remove only the default name the MSI ships, so each IIS app reports under its app pool name.
+          # A name set in an earlier run or by the customer is kept, so the app keeps its APM entity.
+          $application = $xdoc.SelectSingleNode("/nr:configuration/nr:application", $ns)
+          if ($application) {
+            foreach ($nameNode in @($application.SelectNodes("nr:name", $ns))) {
+              if ($nameNode.InnerText.Trim() -eq "My Application") {
+                $application.RemoveChild($nameNode) | Out-Null
+              }
+            }
+            if (-not $application.SelectSingleNode("*")) {
+              # Drop the whitespace left behind, writing <application />
+              $application.IsEmpty = $true
+            }
           }
+
           if ("{{.NEW_RELIC_REGION}}" -like "STAGING") {
             $xdoc.configuration.service.SetAttribute("host", "staging-collector.newrelic.com")
           }
@@ -419,35 +437,67 @@ install:
             }
           }
 
-          if ($xdoc.GetElementsByTagName("applicationLogging")[0]) {
-            $xdoc.configuration.applicationLogging.SetAttribute("enabled", "true")
-            if ($xdoc.GetElementsByTagName("forwarding")[0]) {
-              $xdoc.configuration.applicationLogging.forwarding.SetAttribute("enabled", "true")
-            }
-            else {
-              $child = $xdoc.CreateElement("forwarding", "urn:newrelic-config")
-              $child.SetAttribute("enabled", "true")
-              $xdoc.configuration.applicationLogging.AppendChild($child) | Out-Null
-            }
+          # Turn on application logging and log forwarding only where the file does not set them,
+          # so a customer who turned either off keeps that setting on a rerun
+          $appLogging = $xdoc.SelectSingleNode("/nr:configuration/nr:applicationLogging", $ns)
+          if (-not $appLogging) {
+            $appLogging = $xdoc.CreateElement("applicationLogging", "urn:newrelic-config")
+            $xdoc.DocumentElement.AppendChild($appLogging) | Out-Null
           }
-          else {
-            $child = $xdoc.CreateElement("applicationLogging", "urn:newrelic-config")
-            $child.SetAttribute("enabled", "true")
-            $xdoc.configuration.AppendChild($child) | Out-Null
-            $child = $xdoc.CreateElement("forwarding", "urn:newrelic-config")
-            $child.SetAttribute("enabled", "true")
-            $xdoc.configuration.applicationLogging.AppendChild($child) | Out-Null
+          if (-not $appLogging.HasAttribute("enabled")) {
+            $appLogging.SetAttribute("enabled", "true")
           }
-          
-          $tags = "{{.NEW_RELIC_CLI_TAGS}}"
-          if ($tags) {
-            $child = $xdoc.CreateElement("labels", "urn:newrelic-config")
-            $text = $xdoc.CreateTextNode($tags)
-            $child.AppendChild($text) | Out-Null
-            $xdoc.configuration.AppendChild($child) | Out-Null
+          $forwarding = $appLogging.SelectSingleNode("nr:forwarding", $ns)
+          if (-not $forwarding) {
+            $forwarding = $xdoc.CreateElement("forwarding", "urn:newrelic-config")
+            $appLogging.AppendChild($forwarding) | Out-Null
+          }
+          if (-not $forwarding.HasAttribute("enabled")) {
+            $forwarding.SetAttribute("enabled", "true")
           }
 
-          $xdoc.Save($configPath)
+          # Merge the CLI tags (key:value;key:value, the agent label format) into one <labels> element.
+          # A tag replaces an existing label with the same key; other labels are kept. Earlier versions
+          # of this recipe added a new <labels> element on each run, so all of them are merged.
+          $tags = "{{.NEW_RELIC_CLI_TAGS}}"
+          if ($tags) {
+            $labelNodes = @($xdoc.SelectNodes("/nr:configuration/nr:labels", $ns))
+            $labels = [ordered]@{}
+            foreach ($labelText in @($labelNodes | ForEach-Object { $_.InnerText }) + $tags) {
+              foreach ($pair in $labelText.Split(";")) {
+                $pair = $pair.Trim()
+                if (-not $pair) { continue }
+                $labels[$pair.Split(":")[0].Trim().ToLowerInvariant()] = $pair
+              }
+            }
+            $mergedLabels = @($labels.Values) -join ";"
+
+            if ($labelNodes.Count -eq 0) {
+              $labelsNode = $xdoc.CreateElement("labels", "urn:newrelic-config")
+              $xdoc.DocumentElement.AppendChild($labelsNode) | Out-Null
+            }
+            else {
+              $labelsNode = $labelNodes[0]
+              foreach ($extraNode in @($labelNodes | Select-Object -Skip 1)) {
+                $previous = $extraNode.PreviousSibling
+                if ($previous -and $previous.NodeType -eq [System.Xml.XmlNodeType]::Whitespace) {
+                  $previous.ParentNode.RemoveChild($previous) | Out-Null
+                }
+                $extraNode.ParentNode.RemoveChild($extraNode) | Out-Null
+              }
+            }
+            if ($labelsNode.InnerText -ne $mergedLabels) {
+              $labelsNode.InnerText = $mergedLabels
+            }
+          }
+
+          # Write the file only if something changed, so a rerun with nothing to do leaves it untouched
+          if ($xdoc.OuterXml -ne $originalXml) {
+            $backupPath = "$configPath.$(Get-Date -Format yyyyMMddHHmmss).bak"
+            Copy-Item -LiteralPath $configPath -Destination $backupPath -ErrorAction Stop
+            Write-Host "Saved a backup of newrelic.config to $backupPath"
+            $xdoc.Save($configPath)
+          }
           }
           catch {
             Write-Host -ForegroundColor Red "Failed to configure the New Relic .NET Agent: $($_.Exception.Message)"
