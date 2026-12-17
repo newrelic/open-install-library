@@ -499,8 +499,18 @@ install:
               echo "Status and recent log of $sn:" >&2
               sudo systemctl status --no-pager --full --lines 30 $sn >&2 || true
               echo "Removing the New Relic .NET agent from $sn" >&2
-              sudo rm -f /etc/systemd/system/$sn.d/nr_dotnet_agent_env.conf /etc/systemd/system/$sn.d/nr_dotnet_agent.env
-              sudo rmdir /etc/systemd/system/$sn.d >/dev/null 2>&1 || true
+              dropin="/etc/systemd/system/${sn}.d/nr_dotnet_agent_env.conf"
+              if [[ -f "{{.DOTNET_WORK_DIR}}/kept_dropin.${sn}" ]]
+              then
+                # configure kept this drop-in from an earlier install, possibly with customer edits.
+                # systemd loads only *.conf, so renaming it disables the agent and keeps the file.
+                sudo mv -f "$dropin" "${dropin}.disabled"
+                echo "Your existing drop-in was renamed to ${dropin}.disabled. To restore it, rename it back to ${dropin}." >&2
+              else
+                sudo rm -f "$dropin"
+              fi
+              sudo rm -f "/etc/systemd/system/${sn}.d/nr_dotnet_agent.env"
+              sudo rmdir "/etc/systemd/system/${sn}.d" >/dev/null 2>&1 || true
             done
             sudo systemctl daemon-reload
             NOT_STARTED=""
