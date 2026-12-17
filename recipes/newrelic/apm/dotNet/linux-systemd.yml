@@ -451,10 +451,88 @@ install:
       cmds:
         - sudo systemctl daemon-reload
         - |
+          # Restart each service with the agent and check that it stays running. A service can be
+          # active right after the restart and crash a moment later (for Type=simple, systemctl
+          # returns as soon as the process starts), so record its state, wait, and compare.
+          # A service that fails gets the agent removed and is restarted without it.
+          HEALTH_DIR={{.DOTNET_WORK_DIR}}/service_health
+          rm -rf "$HEALTH_DIR"
+          mkdir -p "$HEALTH_DIR"
+          FAILED=""
+          RESTARTED=""
           for sn in `cat {{.DOTNET_WORK_DIR}}/dotnet_services.txt`; do
             echo "Restarting $sn"
-            sudo systemctl restart $sn
+            if sudo systemctl restart $sn
+            then
+              # Both change if the service crashes and systemd restarts it (Restart=on-failure/always)
+              systemctl show --property NRestarts --property ActiveEnterTimestampMonotonic $sn > "$HEALTH_DIR/$sn"
+              RESTARTED="${RESTARTED} ${sn}"
+            else
+              echo "systemctl restart $sn failed with the New Relic .NET agent" >&2
+              FAILED="${FAILED} ${sn}"
+            fi
           done
+
+          if [[ -n "$RESTARTED" ]]
+          then
+            echo "Waiting 10 seconds to check that the services stay running"
+            sleep 10
+          fi
+          for sn in $RESTARTED; do
+            state=$(systemctl is-active $sn 2>/dev/null || true)
+            now=$(systemctl show --property NRestarts --property ActiveEnterTimestampMonotonic $sn)
+            if [[ "$state" != "active" ]]
+            then
+              echo "$sn did not stay running with the New Relic .NET agent (state: ${state})" >&2
+              FAILED="${FAILED} ${sn}"
+            elif [[ "$now" != "$(cat "$HEALTH_DIR/$sn")" ]]
+            then
+              echo "$sn did not stay running with the New Relic .NET agent (it exited and systemd restarted it)" >&2
+              FAILED="${FAILED} ${sn}"
+            fi
+          done
+          rm -rf "$HEALTH_DIR"
+
+          if [[ -n "$FAILED" ]]
+          then
+            for sn in $FAILED; do
+              echo "Status and recent log of $sn:" >&2
+              sudo systemctl status --no-pager --full --lines 30 $sn >&2 || true
+              echo "Removing the New Relic .NET agent from $sn" >&2
+              sudo rm -f /etc/systemd/system/$sn.d/nr_dotnet_agent_env.conf /etc/systemd/system/$sn.d/nr_dotnet_agent.env
+              sudo rmdir /etc/systemd/system/$sn.d >/dev/null 2>&1 || true
+            done
+            sudo systemctl daemon-reload
+            NOT_STARTED=""
+            for sn in $FAILED; do
+              echo "Restarting $sn without the New Relic .NET agent" >&2
+              sudo systemctl reset-failed $sn >/dev/null 2>&1 || true
+              sudo systemctl restart $sn || NOT_STARTED="${NOT_STARTED} ${sn}"
+            done
+            # The services are no longer stopped by this installer, so restore_services_on_failure has nothing to do
+            rm -f {{.DOTNET_WORK_DIR}}/.services_stopped
+            message="These services did not stay running with the New Relic .NET agent, so the agent was removed from them:${FAILED}."
+            if [[ -n "$NOT_STARTED" ]]
+            then
+              message="${message} These also failed to start without the agent:${NOT_STARTED}."
+            else
+              message="${message} They were restarted without the agent."
+            fi
+            KEPT=""
+            for sn in $RESTARTED; do
+              case " ${FAILED} " in
+                *" ${sn} "*) ;;
+                *) KEPT="${KEPT} ${sn}" ;;
+              esac
+            done
+            if [[ -n "$KEPT" ]]
+            then
+              message="${message} These keep the agent:${KEPT}."
+            fi
+            # Keep this the last line printed: the CLI shows it as the failure reason
+            echo "$message" >&2
+            exit 140
+          fi
         - rm -f {{.DOTNET_WORK_DIR}}/.services_stopped
         - echo "Services restarted"
 
@@ -463,13 +541,18 @@ install:
         - |
           if [[ -f {{.DOTNET_WORK_DIR}}/.services_stopped ]]
           then
-            echo "The New Relic .NET agent installation failed after stopping services. Restarting them." >&2
-            sudo systemctl daemon-reload || true
+            # The CLI reports the last line printed as the failure reason, so stay quiet unless a
+            # service can't be started: the reason the failed step printed stays the last line.
+            sudo systemctl daemon-reload >/dev/null 2>&1 || true
+            NOT_STARTED=""
             for sn in `cat {{.DOTNET_WORK_DIR}}/dotnet_services.txt`; do
-              echo "Starting $sn" >&2
-              sudo systemctl start $sn || echo "Failed to start $sn" >&2
+              sudo systemctl start $sn >/dev/null 2>&1 || NOT_STARTED="${NOT_STARTED} ${sn}"
             done
             rm -f {{.DOTNET_WORK_DIR}}/.services_stopped
+            if [[ -n "$NOT_STARTED" ]]
+            then
+              echo "The New Relic .NET agent installation failed after stopping services, and these could not be started again:${NOT_STARTED}" >&2
+            fi
           fi
 
     cli_validate:
