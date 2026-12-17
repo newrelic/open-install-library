@@ -210,7 +210,9 @@ install:
             # Keep only the variables later tasks need (configure checks NEW_RELIC_APP_NAME), since
             # the process environment can hold other secrets.
             snapshot="{{.DOTNET_WORK_DIR}}/environ.${sn}"
-            pid=$(systemctl show -p MainPID --value "$sn" 2>/dev/null || true)
+            # systemctl show prints Name=value. Its option to print only the value needs systemd 230,
+            # and Amazon Linux 2 has 219, so sed removes the Name= prefix here and in configure.
+            pid=$(systemctl show -p MainPID "$sn" 2>/dev/null | sed 's/^MainPID=//' || true)
             if [[ -n "$pid" && "$pid" != "0" ]] && sudo test -r "/proc/${pid}/environ"
             then
               sudo cat "/proc/${pid}/environ" | tr '\0' '\n' \
@@ -218,7 +220,7 @@ install:
             else
               # The process is gone: fall back to the unit's Environment= settings. systemctl quotes a
               # value that has spaces, so a name is cut at the first space (only its presence matters).
-              systemctl show -p Environment --value "$sn" 2>/dev/null \
+              systemctl show -p Environment "$sn" 2>/dev/null | sed 's/^Environment=//' \
                 | grep -oE '(CORECLR_ENABLE_PROFILING|CORECLR_PROFILER|NEW_RELIC_APP_NAME)=[^" ]*' > "$snapshot" || true
             fi
             enabled=$(sed -n 's/^CORECLR_ENABLE_PROFILING=//p' "$snapshot" | tail -n 1)
@@ -781,10 +783,11 @@ install:
             fi
             if [[ -z "$app_name_source" ]]
             then
-              work_dir=$(systemctl show -p WorkingDirectory --value "$sn" 2>/dev/null | sed 's/^[-!]*//')
+              # sed removes the Name= prefix, as in skip_other_profilers (systemd 219 support)
+              work_dir=$(systemctl show -p WorkingDirectory "$sn" 2>/dev/null | sed -e 's/^WorkingDirectory=//' -e 's/^[-!]*//')
               # The app's directory: the first .dll argument of ExecStart= (dotnet app.dll), or the
               # executable's directory for an apphost or self-contained app
-              exec_argv=$(systemctl show -p ExecStart --value "$sn" 2>/dev/null | sed -n 's/.*argv\[\]=\([^;]*\);.*/\1/p' | head -n 1)
+              exec_argv=$(systemctl show -p ExecStart "$sn" 2>/dev/null | sed -n 's/.*argv\[\]=\([^;]*\);.*/\1/p' | head -n 1)
               app_dir=""
               for arg in $exec_argv; do
                 if [[ "$arg" == *.dll ]]
