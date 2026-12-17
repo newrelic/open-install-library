@@ -417,7 +417,7 @@ install:
             $listing = $WebClient.DownloadString("{{.NEW_RELIC_DOWNLOAD_URL}}dot_net_agent/latest_release/")
             $versions = [regex]::Matches($listing, "NewRelicDotNetAgent_(\d+\.\d+\.\d+)_x64\.msi") | ForEach-Object { [version]$_.Groups[1].Value } | Sort-Object -Unique
             if (-not $versions) {
-              Write-Host -ForegroundColor Red "Could not determine the latest .NET agent version, so the download cannot be verified."
+              [Console]::Error.WriteLine("Could not determine the latest .NET agent version, so the download cannot be verified.")
               exit 28 # cannot verify the download
             }
             $version = ($versions | Select-Object -Last 1).ToString()
@@ -428,7 +428,7 @@ install:
             $releaseData = $WebClient.DownloadString("{{.DOTNET_RELEASE_DATA_URL}}") | ConvertFrom-Json
             $expected = $releaseData.versions.$version.files.$fileName
             if (-not $expected -or $expected -notmatch "^[0-9a-fA-F]{64}$") {
-              Write-Host -ForegroundColor Red "Cannot verify .NET agent ${version}: the release data does not record a SHA-256 for ${fileName}, so it was not installed."
+              [Console]::Error.WriteLine("Cannot verify .NET agent ${version}: the release data does not record a SHA-256 for ${fileName}, so it was not installed.")
               exit 28 # cannot verify the download
             }
 
@@ -453,7 +453,7 @@ install:
             Remove-Item -Path $msi -Force -ErrorAction SilentlyContinue
             Write-Host -ForegroundColor Red "Recorded SHA-256:   $expected"
             Write-Host -ForegroundColor Red "Downloaded SHA-256: $actual"
-            Write-Host -ForegroundColor Red "The downloaded .NET agent $version installer does not match the SHA-256 recorded in the release data, so it was not installed."
+            [Console]::Error.WriteLine("The downloaded .NET agent $version installer does not match the SHA-256 recorded in the release data, so it was not installed.")
             exit 29 # downloaded file does not match the recorded hash
           }
           Write-Host "Verified the SHA-256 of $fileName"
@@ -476,7 +476,7 @@ install:
 
           if ($signature.Status -ne "Valid" -or $signer -ne "New Relic, Inc.") {
             Remove-Item -Path $msi -Force -ErrorAction SilentlyContinue
-            Write-Host -ForegroundColor Red "The downloaded New Relic .NET Agent installer failed signature verification (status: $($signature.Status), signer: $signer), so it was not installed."
+            [Console]::Error.WriteLine("The downloaded New Relic .NET Agent installer failed signature verification (status: $($signature.Status), signer: $signer), so it was not installed.")
             exit 137 # downloaded installer is not validly signed by New Relic
           }
           '
