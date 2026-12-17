@@ -336,13 +336,27 @@ install:
           '
 
     # Finds any existing New Relic .NET Agent MSI install (32 and 64 bit registry Uninstall keys)
-    # and uninstalls it silently via msiexec.
-    # ignore_error: true, so this task never fails the install.
+    # and uninstalls it silently via msiexec (no restart). 0, 1605 (not installed), 1641 and 3010 (restart required)
+    # are accepted. Exits 145 if another installation is still in progress (1618) after retries, and 144 on any
+    # other uninstall failure, so the install does not run over a half-removed agent.
     remove_any_previous:
-      ignore_error: true
       cmds:
         - |
           powershell -command '
+          # Runs msiexec silently without letting it restart the server. Retries while another
+          # installation is in progress (1618), waiting up to about 4 minutes per call.
+          function Invoke-Msiexec([string[]]$msiArgs) {
+            $maxTries = 10
+            for ($try = 1; ; $try++) {
+              $code = (Start-Process -FilePath msiexec.exe -ArgumentList (@("/qn","/norestart") + $msiArgs) -PassThru -Wait -NoNewWindow -RedirectStandardOutput ".\NUL" -ErrorAction Stop).ExitCode
+              if ($null -eq $code) { throw "msiexec.exe did not report an exit code" }
+              if ($code -ne 1618 -or $try -ge $maxTries) { return $code }
+              $delay = [Math]::Min(10 * $try, 30)
+              Write-Host "Another installation is in progress (msiexec 1618). Retrying in $delay seconds (attempt $try of $maxTries)..."
+              Start-Sleep -Seconds $delay
+            }
+          }
+
           function Find-UninstallGuids {
             param (
               [Parameter(Mandatory)]
@@ -362,7 +376,8 @@ install:
               try {
                 $keyData = Get-Item -Path HKLM:\$key -ErrorAction SilentlyContinue
                 $name = $keyData.GetValue("DisplayName")
-                if ($name -and $name -match $Match) {
+                # MSI products are registered under their product code; other entries cannot be removed with msiexec.
+                if ($name -and $name -match $Match -and (Split-Path $key -Leaf) -match "^\{[0-9A-Fa-f-]{36}\}$") {
                   $keyId = Split-Path $key -Leaf
                   $uninstallIds.Add($keyId) | Out-Null
                 }
@@ -380,12 +395,28 @@ install:
           $uninstallIds = Find-UninstallGuids -Match "New Relic .NET Agent"
           foreach ($uninstallId in $uninstallIds) {
             try {
-              Start-Process -FilePath msiexec.exe -ArgumentList "/qn","/x $uninstallId" -Wait -NoNewWindow
+              $uninstallCode = Invoke-Msiexec @("/x", $uninstallId)
             }
             catch {
-              Write-Host -ForegroundColor Yellow "Warning: failed to launch msiexec.exe to remove previous New Relic .NET Agent install ($uninstallId): $($_.Exception.Message)"
+              [Console]::Error.WriteLine("Failed to remove the previous New Relic .NET Agent install ($uninstallId): msiexec.exe could not be launched ($($_.Exception.Message)).")
+              exit 144 # failed to uninstall the previous agent
             }
+
+            # https://learn.microsoft.com/windows/win32/msi/error-codes
+            if (@(0,1605) -Contains $uninstallCode) { continue }
+            if (@(1641,3010) -Contains $uninstallCode) {
+              Write-Host -ForegroundColor Yellow "Warning: The previous New Relic .NET Agent was removed, but Windows reports that a restart is required to finish removing it (msiexec $uninstallCode). Restart the server when convenient."
+              continue
+            }
+            if ($uninstallCode -eq 1618) {
+              [Console]::Error.WriteLine("Failed to remove the previous New Relic .NET Agent install: another installation is still in progress (msiexec 1618). Wait for it to finish, then run the installation again.")
+              exit 145 # another installation in progress
+            }
+            $reason = (New-Object ComponentModel.Win32Exception([int]$uninstallCode)).Message
+            [Console]::Error.WriteLine("Failed to remove the previous New Relic .NET Agent install ($uninstallId): msiexec exited with code $uninstallCode ($reason). Uninstall it from Apps or Programs and Features, then run the installation again.")
+            exit 144 # failed to uninstall the previous agent
           }
+          exit 0
           '
 
     # Enables TLS 1.2/1.3 for the download, then downloads the latest agent MSI (using HTTPS_PROXY if set)
@@ -482,26 +513,49 @@ install:
           '
         - echo "Verified the signature of the New Relic .NET Agent installer"
 
-    # Runs the downloaded MSI silently with the license key.
-    # Treats exit codes 0, 1641, and 3010 as success; any other msiexec exit code is raised as this task's exit code.
-    # Exits 139 if msiexec.exe cannot be launched.
+    # Runs the downloaded MSI silently with the license key, without letting it restart the server.
+    # 0 is success; 1641 and 3010 (restart required) succeed with a warning.
+    # Exits 145 if another installation is still in progress (1618) after retries, 143 on any other msiexec
+    # failure (the msiexec code is in the message), and 139 if msiexec.exe cannot be launched.
     install:
       cmds:
         - |
           powershell -command '
+          # Runs msiexec silently without letting it restart the server. Retries while another
+          # installation is in progress (1618), waiting up to about 4 minutes per call.
+          function Invoke-Msiexec([string[]]$msiArgs) {
+            $maxTries = 10
+            for ($try = 1; ; $try++) {
+              $code = (Start-Process -FilePath msiexec.exe -ArgumentList (@("/qn","/norestart") + $msiArgs) -PassThru -Wait -NoNewWindow -RedirectStandardOutput ".\NUL" -ErrorAction Stop).ExitCode
+              if ($null -eq $code) { throw "msiexec.exe did not report an exit code" }
+              if ($code -ne 1618 -or $try -ge $maxTries) { return $code }
+              $delay = [Math]::Min(10 * $try, 30)
+              Write-Host "Another installation is in progress (msiexec 1618). Retrying in $delay seconds (attempt $try of $maxTries)..."
+              Start-Sleep -Seconds $delay
+            }
+          }
+
           try {
-            $installCode = (Start-Process -FilePath msiexec.exe -ArgumentList "/qn","/i","$env:TEMP\NewRelicDotNetAgent_x64.msi","NR_LICENSE_KEY={{.NEW_RELIC_LICENSE_KEY}}" -PassThru -Wait -NoNewWindow -RedirectStandardOutput ".\NUL").ExitCode
+            $installCode = Invoke-Msiexec @("/i","`"$env:TEMP\NewRelicDotNetAgent_x64.msi`"","NR_LICENSE_KEY={{.NEW_RELIC_LICENSE_KEY}}")
           }
           catch {
-            Write-Host -ForegroundColor Red "Failed to launch msiexec.exe to install the New Relic .NET Agent: $($_.Exception.Message)"
             Write-Host -ForegroundColor Red "This can happen if antivirus/endpoint protection software is blocking msiexec.exe, or if the current user lacks permission to execute it."
+            [Console]::Error.WriteLine("Failed to launch msiexec.exe to install the New Relic .NET Agent: $($_.Exception.Message)")
             exit 139 # failed to start installer process
           }
 
-          # https://docs.microsoft.com/en-us/windows/win32/msi/error-codes
-          if (@(0,1641,3010) -NotContains $installCode) {
-            Write-Host -ForegroundColor Red "Failed to install New Relic .NET Agent ($installCode)"
-            exit $installCode # install code error
+          # https://learn.microsoft.com/windows/win32/msi/error-codes
+          if (@(1641,3010) -Contains $installCode) {
+            Write-Host -ForegroundColor Yellow "Warning: The New Relic .NET Agent was installed, but a restart is required to finish the installation (msiexec $installCode). Restart the server when convenient."
+          }
+          elseif ($installCode -eq 1618) {
+            [Console]::Error.WriteLine("Failed to install the New Relic .NET Agent: another installation is still in progress (msiexec 1618). Wait for it to finish, then run the installation again.")
+            exit 145 # another installation in progress
+          }
+          elseif ($installCode -ne 0) {
+            $reason = (New-Object ComponentModel.Win32Exception([int]$installCode)).Message
+            [Console]::Error.WriteLine("Failed to install the New Relic .NET Agent: msiexec exited with code $installCode ($reason)")
+            exit 143 # msiexec install failed
           }
           '
         - echo "New Relic .NET Agent installed"
