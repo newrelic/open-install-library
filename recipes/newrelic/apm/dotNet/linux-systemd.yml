@@ -89,8 +89,11 @@ install:
   silent: true
 
   vars:
-    # Working directory for the files the tasks share (services list, downloaded tarball, ...)
-    DOTNET_WORK_DIR: /tmp/dotnet-guided-install
+    # Private working directory for the files the tasks share (services list, downloaded tarball, ...).
+    # mktemp -d creates a new directory with mode 700 that only the installing user can use. Task runs
+    # this command once per run and caches the result, so every task gets the same path.
+    DOTNET_WORK_DIR:
+      sh: mktemp -d /tmp/dotnet-guided-install.XXXXXXXXXX
     # The agent repository's reviewed record of the SHA-256 of every file on the download site
     DOTNET_RELEASE_DATA_URL: https://raw.githubusercontent.com/newrelic/newrelic-dotnet-agent/main/release-data/download-site-hashes.json
     # Fingerprint of the New Relic package signing key (NEWRELIC_APT_2DAD550E.public)
@@ -99,6 +102,8 @@ install:
   tasks:
     default:
       cmds:
+        # Runs last when this task exits, success or failure, and removes the working directory.
+        - defer: { task: cleanup_temp_files }
         - task: verify_continue
         - task: assert_pre_req
         - task: find_dotnet_services
@@ -112,7 +117,6 @@ install:
         - task: start
         - task: cli_validate
         - task: ensure_sites_started
-        - task: cleanup_temp_files
 
     verify_continue:
       cmds:
@@ -185,9 +189,6 @@ install:
       env:
         DOTNET_SERVICES_FILE: "{{.DOTNET_WORK_DIR}}/dotnet_services.txt"
       cmds:
-        - rm -rf {{.DOTNET_WORK_DIR}}
-        - mkdir -p {{.DOTNET_WORK_DIR}}
-        - chmod -R 777 {{.DOTNET_WORK_DIR}}
         - *dotnet_discovery
         - echo "Done finding .NET services"
 
@@ -723,8 +724,8 @@ install:
           done
         - echo "Done pinging sites"
 
+    # Runs as a defer, so it prints nothing: the CLI reports the last output line as the failure reason.
     cleanup_temp_files:
       ignore_error: true
       cmds:
-        - rm -rf {{.DOTNET_WORK_DIR}}
-        - echo "Done cleaning up"
+        - rm -rf "{{.DOTNET_WORK_DIR}}" >/dev/null 2>&1
