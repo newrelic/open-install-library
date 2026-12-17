@@ -359,8 +359,10 @@ install:
           then
             # Runs sudo apt-get with the given arguments. apt-get exits 100 both when another process
             # (e.g. unattended-upgrades, cloud-init) holds the apt/dpkg lock and for any other error,
-            # so a lock is told apart by apt's message. Only a lock is retried, and reported as a
-            # lock (27) if it is never released; any other failure exits 34 and shows apt's error.
+            # so a lock is told apart by apt's message, which LC_ALL=C keeps in English whatever the host's
+            # locale. Only a lock is retried, and reported as a lock (27) if it is never released; any
+            # other failure exits 34 and shows apt's error. An exit 100 without a known lock message is
+            # retried twice first, in case it is a lock worded in a way the list doesn't match.
             # Options, before the apt-get arguments: --lock-timeout <seconds> (default 30) is passed as
             # DPkg::Lock::Timeout, which makes apt 1.9.11+ wait that long for the dpkg lock on each attempt
             # (older apt ignores it); --allow-failure shows any other failure and returns its exit code.
@@ -370,6 +372,7 @@ install:
               local attempt=1
               local lock_timeout=30
               local allow_failure=0
+              local unknown_retries=0
               local err_file rc first_error
               while :; do
                 case "$1" in
@@ -382,15 +385,24 @@ install:
               while true; do
                 # "|| rc=$?" keeps the task shell's errexit from exiting on apt's failure
                 rc=0
-                sudo apt-get -o DPkg::Lock::Timeout=${lock_timeout} "$@" 2> "$err_file" || rc=$?
+                # env sets LC_ALL whatever sudo's env_keep/env_reset settings are
+                sudo env LC_ALL=C apt-get -o DPkg::Lock::Timeout=${lock_timeout} "$@" 2> "$err_file" || rc=$?
                 if [ $rc -eq 0 ]
                 then
                   cat "$err_file" >&2
                   rm -f "$err_file"
                   return 0
                 fi
-                if [ $rc -ne 100 ] || ! grep -qE 'Could not get lock|Unable to acquire the dpkg frontend lock|Unable to lock|is held by process|is locked by another process' "$err_file"
+                if [ $rc -eq 100 ] && grep -qE 'Could not get lock|Unable to acquire the dpkg frontend lock|Unable to lock|is held by process|is locked by another process' "$err_file"
                 then
+                  [ $attempt -ge $max_attempts ] && break
+                  echo "apt-get is locked by another process, retrying in ${delay}s (attempt ${attempt}/${max_attempts})..." >&2
+                  attempt=$((attempt + 1))
+                elif [ $rc -eq 100 ] && [ $allow_failure -eq 0 ] && [ $unknown_retries -lt 2 ]
+                then
+                  unknown_retries=$((unknown_retries + 1))
+                  echo "apt-get $* failed (exit 100) without a known lock message, retrying in ${delay}s in case the apt/dpkg lock is held (${unknown_retries}/2)..." >&2
+                else
                   if [ $allow_failure -eq 1 ]
                   then
                     cat "$err_file" >&2
@@ -405,10 +417,7 @@ install:
                   echo "apt-get $* failed (exit ${rc}): ${first_error}" >&2
                   exit 34
                 fi
-                [ $attempt -ge $max_attempts ] && break
-                echo "apt-get is locked by another process, retrying in ${delay}s (attempt ${attempt}/${max_attempts})..." >&2
                 sleep $delay
-                attempt=$((attempt + 1))
               done
               echo "Giving up: apt-get is still locked by another process after ${max_attempts} attempts:" >&2
               tail -n 5 "$err_file" >&2
@@ -581,6 +590,7 @@ install:
               local attempt=1
               local lock_timeout=30
               local allow_failure=0
+              local unknown_retries=0
               local err_file rc first_error
               while :; do
                 case "$1" in
@@ -593,15 +603,24 @@ install:
               while true; do
                 # "|| rc=$?" keeps the task shell's errexit from exiting on apt's failure
                 rc=0
-                sudo apt-get -o DPkg::Lock::Timeout=${lock_timeout} "$@" 2> "$err_file" || rc=$?
+                # env sets LC_ALL whatever sudo's env_keep/env_reset settings are
+                sudo env LC_ALL=C apt-get -o DPkg::Lock::Timeout=${lock_timeout} "$@" 2> "$err_file" || rc=$?
                 if [ $rc -eq 0 ]
                 then
                   cat "$err_file" >&2
                   rm -f "$err_file"
                   return 0
                 fi
-                if [ $rc -ne 100 ] || ! grep -qE 'Could not get lock|Unable to acquire the dpkg frontend lock|Unable to lock|is held by process|is locked by another process' "$err_file"
+                if [ $rc -eq 100 ] && grep -qE 'Could not get lock|Unable to acquire the dpkg frontend lock|Unable to lock|is held by process|is locked by another process' "$err_file"
                 then
+                  [ $attempt -ge $max_attempts ] && break
+                  echo "apt-get is locked by another process, retrying in ${delay}s (attempt ${attempt}/${max_attempts})..." >&2
+                  attempt=$((attempt + 1))
+                elif [ $rc -eq 100 ] && [ $allow_failure -eq 0 ] && [ $unknown_retries -lt 2 ]
+                then
+                  unknown_retries=$((unknown_retries + 1))
+                  echo "apt-get $* failed (exit 100) without a known lock message, retrying in ${delay}s in case the apt/dpkg lock is held (${unknown_retries}/2)..." >&2
+                else
                   if [ $allow_failure -eq 1 ]
                   then
                     cat "$err_file" >&2
@@ -616,10 +635,7 @@ install:
                   echo "apt-get $* failed (exit ${rc}): ${first_error}" >&2
                   exit 34
                 fi
-                [ $attempt -ge $max_attempts ] && break
-                echo "apt-get is locked by another process, retrying in ${delay}s (attempt ${attempt}/${max_attempts})..." >&2
                 sleep $delay
-                attempt=$((attempt + 1))
               done
               echo "Giving up: apt-get is still locked by another process after ${max_attempts} attempts:" >&2
               tail -n 5 "$err_file" >&2
