@@ -269,6 +269,35 @@ install:
             rm -f "$errfile"
           }
 
+          # Behind a proxy, the CLI runs with HTTPS_PROXY set, and the tasks inherit it. curl and wget
+          # read it, but sudo's env_reset removes the proxy variables (the sudoers default on Ubuntu,
+          # Debian, RHEL, Amazon Linux and SLES), so apt-get, yum and zypper would bypass the proxy.
+          # So sudo passes them through, in the environment rather than on the command line (apt -o,
+          # yum --setopt), where any local user could see proxy credentials in ps. The apt repository
+          # is http://, and wget reads only the lowercase names, so those default to HTTPS_PROXY.
+          if [[ -n "${HTTPS_PROXY:-}${https_proxy:-}${HTTP_PROXY:-}${http_proxy:-}" ]]
+          then
+            if [[ -n "${HTTPS_PROXY:-}${https_proxy:-}" ]]
+            then
+              export HTTPS_PROXY="${HTTPS_PROXY:-$https_proxy}"
+              export https_proxy="${https_proxy:-$HTTPS_PROXY}" HTTP_PROXY="${HTTP_PROXY:-${http_proxy:-$HTTPS_PROXY}}"
+              export http_proxy="${http_proxy:-$HTTP_PROXY}"
+            fi
+            if [[ -n "${NO_PROXY:-}${no_proxy:-}" ]]
+            then
+              export NO_PROXY="${NO_PROXY:-$no_proxy}" no_proxy="${no_proxy:-$NO_PROXY}"
+            fi
+            # A sudoers rule without SETENV (or ALL) refuses --preserve-env, so if the probe fails, plain sudo
+            # is used, and the package managers use only a proxy set in their own configuration.
+            # (-n keeps the probe from prompting for a password.)
+            if command sudo -n --preserve-env=HTTPS_PROXY true >/dev/null 2>&1
+            then
+              sudo() { command sudo --preserve-env=HTTPS_PROXY,https_proxy,HTTP_PROXY,http_proxy,NO_PROXY,no_proxy "$@"; }
+            else
+              echo "Couldn't confirm that sudo passes the proxy variables (sudo -n --preserve-env=HTTPS_PROXY true failed), so the proxy isn't passed to apt-get, yum and zypper, which use only a proxy set in their own configuration. If a download fails, run the installer as root or allow SETENV in sudoers."
+            fi
+          fi
+
           IS_YUM_INSTALLED=$(which yum 2>&1 || true)
           IS_ZYPPER_INSTALLED=$(which zypper 2>/dev/null || true)
           IS_APT_INSTALLED=$(which apt-get 2>/dev/null || true)
@@ -581,6 +610,31 @@ install:
     install:
       cmds:
         - |
+          # The same proxy pass-through as in setup_repo (each task cmd runs in its own shell), since
+          # yum and zypper can refresh expired repository metadata when they install.
+          if [[ -n "${HTTPS_PROXY:-}${https_proxy:-}${HTTP_PROXY:-}${http_proxy:-}" ]]
+          then
+            if [[ -n "${HTTPS_PROXY:-}${https_proxy:-}" ]]
+            then
+              export HTTPS_PROXY="${HTTPS_PROXY:-$https_proxy}"
+              export https_proxy="${https_proxy:-$HTTPS_PROXY}" HTTP_PROXY="${HTTP_PROXY:-${http_proxy:-$HTTPS_PROXY}}"
+              export http_proxy="${http_proxy:-$HTTP_PROXY}"
+            fi
+            if [[ -n "${NO_PROXY:-}${no_proxy:-}" ]]
+            then
+              export NO_PROXY="${NO_PROXY:-$no_proxy}" no_proxy="${no_proxy:-$NO_PROXY}"
+            fi
+            # A sudoers rule without SETENV (or ALL) refuses --preserve-env, so if the probe fails, plain sudo
+            # is used, and the package managers use only a proxy set in their own configuration.
+            # (-n keeps the probe from prompting for a password.)
+            if command sudo -n --preserve-env=HTTPS_PROXY true >/dev/null 2>&1
+            then
+              sudo() { command sudo --preserve-env=HTTPS_PROXY,https_proxy,HTTP_PROXY,http_proxy,NO_PROXY,no_proxy "$@"; }
+            else
+              echo "Couldn't confirm that sudo passes the proxy variables (sudo -n --preserve-env=HTTPS_PROXY true failed), so the proxy isn't passed to apt-get, yum and zypper, which use only a proxy set in their own configuration. If a download fails, run the installer as root or allow SETENV in sudoers."
+            fi
+          fi
+
           IS_YUM_INSTALLED=$(which yum 2>&1 || true)
           IS_ZYPPER_INSTALLED=$(which zypper 2>/dev/null || true)
           IS_APT_INSTALLED=$(which apt-get 2>/dev/null || true)
@@ -709,6 +763,161 @@ install:
               | grep -v -x -e '' -e 'My Application' | head -n 1
           }
 
+          # Exits 0 if a newrelic.config sets <proxy host=...> (outside comments)
+          config_has_proxy() {
+            sudo cat "$1" 2>/dev/null | tr '\r\n' '  ' \
+              | sed -e 's/<!--\([^-]\|-[^-]\)*-->//g' \
+              | grep -q '<proxy[[:space:]][^>]*host='
+          }
+
+          # Prints the newrelic.config the agent of service $1 reads: the first one it finds in the app's
+          # directory, the service's WorkingDirectory=, and CORECLR_NEWRELIC_HOME
+          agent_config() {
+            local work_dir exec_argv app_dir arg exec_path config
+            # sed removes the Name= prefix, as in skip_other_profilers (systemd 219 support)
+            work_dir=$(systemctl show -p WorkingDirectory "$1" 2>/dev/null | sed -e 's/^WorkingDirectory=//' -e 's/^[-!]*//')
+            # The app's directory: the first .dll argument of ExecStart= (dotnet app.dll), or the
+            # executable's directory for an apphost or self-contained app
+            exec_argv=$(systemctl show -p ExecStart "$1" 2>/dev/null | sed -n 's/.*argv\[\]=\([^;]*\);.*/\1/p' | head -n 1)
+            app_dir=""
+            for arg in $exec_argv; do
+              if [[ "$arg" == *.dll ]]
+              then
+                # A relative path is relative to the service's WorkingDirectory= (/ if unset)
+                if [[ "$arg" != /* ]]
+                then
+                  arg="${work_dir:-}/${arg}"
+                fi
+                app_dir=$(dirname "$arg")
+                break
+              fi
+            done
+            exec_path=$(printf '%s\n' $exec_argv | head -n 1)
+            if [[ -z "$app_dir" && -n "$exec_path" && "$(basename "$exec_path")" != "dotnet" ]]
+            then
+              app_dir=$(dirname "$exec_path")
+            fi
+            for config in "${app_dir:+${app_dir}/newrelic.config}" "${work_dir:+${work_dir}/newrelic.config}" /usr/local/newrelic-dotnet-agent/newrelic.config; do
+              if [[ -n "$config" ]] && sudo test -f "$config"
+              then
+                printf '%s\n' "$config"
+                return 0
+              fi
+            done
+          }
+
+          # Decodes the %XX escapes of a URL part. The value goes through stdin, not the command line.
+          url_decode() {
+            printf '%s\n' "$1" | LC_ALL=C awk '{
+              out = ""; n = length($0)
+              for (i = 1; i <= n; i++) {
+                c = substr($0, i, 1)
+                hi = index("0123456789abcdef", tolower(substr($0, i + 1, 1)))
+                lo = index("0123456789abcdef", tolower(substr($0, i + 2, 1)))
+                if (c == "%" && i + 2 <= n && hi && lo) { c = sprintf("%c", (hi - 1) * 16 + lo - 1); i += 2 }
+                out = out c
+              }
+              printf "%s", out
+            }'
+          }
+
+          # Prints NAME="value" for an EnvironmentFile=, escaping the characters systemd unescapes in double quotes
+          env_line() {
+            printf '%s="%s"\n' "$1" "$(printf '%s' "$2" | sed 's/[\\"$`]/\\&/g')"
+          }
+
+          # The agent's proxy, from the HTTPS_PROXY the CLI runs with: [scheme://][user[:password]@]host[:port][/path].
+          # The agent gets its own NEW_RELIC_PROXY_* settings instead of HTTPS_PROXY, which would also send
+          # the app's own requests through the proxy. Credentials should be URL-encoded, but an unencoded
+          # @ or / in them still works: the host follows the last @. (So an @ in the path isn't supported.)
+          proxy_url="${HTTPS_PROXY:-${https_proxy:-}}"
+          proxy_host=""
+          if [[ -n "$proxy_url" ]]
+          then
+            proxy_scheme="http"
+            proxy_rest="$proxy_url"
+            if [[ "$proxy_rest" == *://* ]]
+            then
+              proxy_scheme=$(printf '%s' "${proxy_rest%%://*}" | tr '[:upper:]' '[:lower:]')
+              proxy_rest="${proxy_rest#*://}"
+            fi
+            proxy_userinfo=""
+            if [[ "$proxy_rest" == *@* ]]
+            then
+              proxy_userinfo="${proxy_rest%@*}"
+              proxy_rest="${proxy_rest##*@}"
+            fi
+            proxy_authority="${proxy_rest%%/*}"
+            proxy_path=""
+            if [[ "$proxy_rest" == */?* ]]
+            then
+              proxy_path="/${proxy_rest#*/}"
+            fi
+            proxy_port=""
+            if [[ "$proxy_authority" == \[* ]]
+            then
+              # IPv6 address: [::1]:3128
+              proxy_host="${proxy_authority%%]*}]"
+              proxy_port="${proxy_authority#*]}"
+              proxy_port="${proxy_port#:}"
+            elif [[ "$proxy_authority" == *:* ]]
+            then
+              proxy_host="${proxy_authority%:*}"
+              proxy_port="${proxy_authority##*:}"
+            else
+              proxy_host="$proxy_authority"
+            fi
+            if [[ -z "$proxy_port" ]]
+            then
+              proxy_port=80
+              if [[ "$proxy_scheme" == "https" ]]; then proxy_port=443; fi
+            fi
+            if [[ "$proxy_scheme" != "http" && "$proxy_scheme" != "https" ]] || [[ -z "$proxy_host" || "$proxy_host" == "[]" ]] \
+              || ! [[ "$proxy_port" =~ ^[1-9][0-9]{0,4}$ ]] || (( proxy_port > 65535 ))
+            then
+              echo "The .NET agent was not configured to use a proxy: HTTPS_PROXY is not a valid http:// or https:// proxy URL. To use one, set the proxy in newrelic.config."
+              proxy_host=""
+            elif [[ "$proxy_scheme" == "https" ]]
+            then
+              # The agent prefixes http:// to a host without a scheme
+              proxy_host="https://${proxy_host}"
+            fi
+            # The agent has no NO_PROXY setting, so if NO_PROXY excludes the collector, it doesn't get the proxy
+            if [[ -n "$proxy_host" ]]
+            then
+              # One entry per line, so a * entry isn't expanded as a glob. An entry matches without a leading
+              # * or . and without a :port (*.newrelic.com, .newrelic.com and newrelic.com:443 all match).
+              no_proxy_entry=$(printf '%s\n' "${NO_PROXY:-},${no_proxy:-}" | tr ',' '\n' | tr -d ' \t' | tr '[:upper:]' '[:lower:]' \
+                | while IFS= read -r entry; do
+                    domain="${entry#\*}"
+                    domain="${domain#.}"
+                    domain="${domain%%:*}"
+                    if [[ "$entry" == "*" ]]
+                    then
+                      domain="*"
+                    fi
+                    case "$domain" in
+                      '*'|newrelic.com|nr-data.net|eu01.nr-data.net|*collector*.newrelic.com|*collector*.nr-data.net) printf '%s\n' "$entry"; break ;;
+                    esac
+                  done)
+              if [[ -n "$no_proxy_entry" ]]
+              then
+                echo "The .NET agent was not configured to use the proxy: NO_PROXY (${no_proxy_entry}) excludes the New Relic collector."
+                proxy_host=""
+              fi
+            fi
+            proxy_user=""
+            proxy_pass=""
+            if [[ -n "$proxy_userinfo" ]]
+            then
+              proxy_user=$(url_decode "${proxy_userinfo%%:*}")
+              if [[ "$proxy_userinfo" == *:* ]]
+              then
+                proxy_pass=$(url_decode "${proxy_userinfo#*:}")
+              fi
+            fi
+          fi
+
           for sn in `cat {{.DOTNET_WORK_DIR}}/dotnet_services.txt`; do
             dropin_dir="/etc/systemd/system/${sn}.d"
             dropin="${dropin_dir}/nr_dotnet_agent_env.conf"
@@ -721,6 +930,36 @@ install:
             # writing the key, so it is never world-readable.
             sudo install -m 600 -o root -g root /dev/null "$env_file"
             printf 'NEW_RELIC_LICENSE_KEY=%s\n' "{{.NEW_RELIC_LICENSE_KEY}}" | sudo tee "$env_file" >/dev/null
+
+            # The proxy goes in the same file, since its URL can hold credentials. The file is rewritten on
+            # every run, so a rerun with a changed or no HTTPS_PROXY updates or removes it. A proxy the
+            # customer set in the drop-in (the EnvironmentFile= would override it) or in the newrelic.config
+            # the agent reads (the NEW_RELIC_PROXY_* variables would override it) is kept.
+            if [[ -n "$proxy_host" ]]
+            then
+              config=$(agent_config "$sn")
+              if [[ -f "$dropin" ]] && sudo grep -Eq '^[[:space:]]*Environment=.*NEW_RELIC_PROXY_HOST=' "$dropin"
+              then
+                echo "Keeping the proxy settings of ${sn} in ${dropin}"
+              elif [[ -n "$config" ]] && config_has_proxy "$config"
+              then
+                echo "Keeping the proxy settings of ${sn} in ${config}"
+              else
+                {
+                  env_line NEW_RELIC_PROXY_HOST "$proxy_host"
+                  env_line NEW_RELIC_PROXY_PORT "$proxy_port"
+                  if [[ -n "$proxy_path" && "$proxy_path" != "/" ]]; then env_line NEW_RELIC_PROXY_URI_PATH "$proxy_path"; fi
+                  if [[ -n "$proxy_user" ]]; then env_line NEW_RELIC_PROXY_USER "$proxy_user"; fi
+                  if [[ -n "$proxy_pass" ]]; then env_line NEW_RELIC_PROXY_PASS "$proxy_pass"; fi
+                } | sudo tee -a "$env_file" >/dev/null
+                echo "Configured the .NET agent of ${sn} to use the proxy ${proxy_host}:${proxy_port}"
+                if [[ "$proxy_host" == https://* && -z "${https_warned:-}" ]]
+                then
+                  echo "HTTPS_PROXY is an https:// proxy, which the .NET agent supports only in apps on .NET 8 or later. For an older app, use an http:// proxy URL or set the proxy in newrelic.config."
+                  https_warned=1
+                fi
+              fi
+            fi
 
             nr_region="{{.NEW_RELIC_REGION}}"
             staging=0
@@ -783,39 +1022,11 @@ install:
             fi
             if [[ -z "$app_name_source" ]]
             then
-              # sed removes the Name= prefix, as in skip_other_profilers (systemd 219 support)
-              work_dir=$(systemctl show -p WorkingDirectory "$sn" 2>/dev/null | sed -e 's/^WorkingDirectory=//' -e 's/^[-!]*//')
-              # The app's directory: the first .dll argument of ExecStart= (dotnet app.dll), or the
-              # executable's directory for an apphost or self-contained app
-              exec_argv=$(systemctl show -p ExecStart "$sn" 2>/dev/null | sed -n 's/.*argv\[\]=\([^;]*\);.*/\1/p' | head -n 1)
-              app_dir=""
-              for arg in $exec_argv; do
-                if [[ "$arg" == *.dll ]]
-                then
-                  # A relative path is relative to the service's WorkingDirectory= (/ if unset)
-                  if [[ "$arg" != /* ]]
-                  then
-                    arg="${work_dir:-}/${arg}"
-                  fi
-                  app_dir=$(dirname "$arg")
-                  break
-                fi
-              done
-              exec_path=$(printf '%s\n' $exec_argv | head -n 1)
-              if [[ -z "$app_dir" && -n "$exec_path" && "$(basename "$exec_path")" != "dotnet" ]]
+              config=$(agent_config "$sn")
+              if [[ -n "$config" && -n "$(config_app_name "$config")" ]]
               then
-                app_dir=$(dirname "$exec_path")
+                app_name_source="$config"
               fi
-              for config in "${app_dir:+${app_dir}/newrelic.config}" "${work_dir:+${work_dir}/newrelic.config}" /usr/local/newrelic-dotnet-agent/newrelic.config; do
-                if [[ -n "$config" ]] && sudo test -f "$config"
-                then
-                  if [[ -n "$(config_app_name "$config")" ]]
-                  then
-                    app_name_source="$config"
-                  fi
-                  break
-                fi
-              done
             fi
 
             sudo install -m 644 -o root -g root /dev/null "$dropin"
