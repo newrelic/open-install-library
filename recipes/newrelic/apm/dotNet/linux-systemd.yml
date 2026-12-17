@@ -117,6 +117,7 @@ install:
         - task: start
         - task: cli_validate
         - task: ensure_sites_started
+        - task: report_agent_status
 
     verify_continue:
       cmds:
@@ -730,32 +731,162 @@ install:
             pid=$(systemctl show --property MainPID $sn 2>/dev/null | sed 's/MainPID=//')
             echo "${pid}" >> {{.DOTNET_WORK_DIR}}/dotnet_service_pids.txt
           done
-        # For each PID, get the port(s) it is listening on by inspecting /proc/${pid}/fd (open files)
-        # and comparing them with open TCP ports in /proc/net/tcp
+        # For each PID, find the TCP ports it listens on (IPv4 and IPv6): match the inodes of its open
+        # sockets (/proc/${pid}/fd) exactly against the inode column of the LISTEN (0A) sockets in
+        # /proc/net/tcp and /proc/net/tcp6. Writes "<host> <port>" lines, with the hex address and port decoded.
         - |
-          realAwk=$(readlink -f $(which awk))
-          awkArgs=''
-          if [[ "${realAwk}" == "/usr/bin/gawk" ]]; then
-            awkArgs="--non-decimal-data"
-          fi
+          touch "{{.DOTNET_WORK_DIR}}/listeners.txt"
           for pid in `cat {{.DOTNET_WORK_DIR}}/dotnet_service_pids.txt`; do
-            for socket in $(sudo ls -l /proc/${pid}/fd |grep socket |sed 's/.*\[//' |sed 's/\]//' |uniq); do
-              hexport=$(sudo grep ${socket} /proc/net/tcp |awk '{print $2}' |cut -d':' -f2)
-              if [[ "${hexport}" -ne "" ]]; then
-                echo "${hexport}" | awk $awkArgs '{ printf("%d\n","0x"$1) }' | tee -a {{.DOTNET_WORK_DIR}}/ports.txt
-              fi
-            done
+            inodes=$(sudo ls -l /proc/${pid}/fd 2>/dev/null | sed -n 's/.*socket:\[\([0-9]*\)\]$/\1/p' | tr '\n' ' ')
+            sudo cat /proc/net/tcp /proc/net/tcp6 2>/dev/null | awk -v inodes=" ${inodes} " '
+              function hex(h,   i, n) { n = 0; for (i = 1; i <= length(h); i++) n = n * 16 + index("0123456789ABCDEF", toupper(substr(h, i, 1))) - 1; return n }
+              # Each 32-bit word of the address is in host byte order (little-endian on x86_64 and aarch64)
+              function word(w) { return substr(w, 7, 2) substr(w, 5, 2) substr(w, 3, 2) substr(w, 1, 2) }
+              $4 == "0A" && index(inodes, " " $10 " ") {
+                split($2, a, ":")
+                if (a[1] == "00000000") host = "127.0.0.1"
+                else if (a[1] == "00000000000000000000000000000000") host = "[::1]"
+                else if (length(a[1]) == 8) { w = word(a[1]); host = hex(substr(w, 1, 2)) "." hex(substr(w, 3, 2)) "." hex(substr(w, 5, 2)) "." hex(substr(w, 7, 2)) }
+                else { s = ""; for (j = 1; j <= 32; j += 8) s = s word(substr(a[1], j, 8)); host = "[" substr(s, 1, 4); for (j = 5; j <= 32; j += 4) host = host ":" substr(s, j, 4); host = host "]" }
+                port = hex(a[2])
+                if (!seen[port]++) print host, port
+              }' >> "{{.DOTNET_WORK_DIR}}/listeners.txt"
           done
-        # Get the root (/) URL for the service listening on each port found
+        # Get the root (/) URL for the service listening on each port found. Use https if the port does not answer http.
         - |
-          for pn in `cat {{.DOTNET_WORK_DIR}}/ports.txt`; do
-            echo "Pinging http://localhost:$pn"
+          while read -r host port; do
+            url="http://${host}:${port}/"
+            if ! curl --silent --output /dev/null --max-time 5 "$url"; then
+              curl --silent --insecure --output /dev/null --max-time 5 "https://${host}:${port}/" && url="https://${host}:${port}/"
+            fi
+            echo "Pinging ${url}"
             for i in {1..3}; do
               sleep 1
-              curl --silent http://localhost:$pn > /dev/null || true
+              curl --silent --insecure --output /dev/null --max-time 10 "$url" || true
             done
-          done
+          done < "{{.DOTNET_WORK_DIR}}/listeners.txt"
         - echo "Done pinging sites"
+
+    # Informational only: reports, for each service, whether its .NET agent connected to New Relic, and where the
+    # agent and profiler logs are if it did not. An agent that does not connect (for example, because the license key
+    # is not valid) does not fail the install. Waits up to 90 seconds in total for the agents to connect.
+    report_agent_status:
+      ignore_error: true
+      cmds:
+        - |
+          # The first of the given variables that is set in the environment of process $1
+          env_of() {
+            local pid=$1
+            shift
+            for name in "$@"; do
+              value=$(sudo cat /proc/${pid}/environ 2>/dev/null | tr '\0' '\n' | sed -n "s/^${name}=//p" | head -n 1)
+              if [[ -n "$value" ]]; then
+                echo "$value"
+                return
+              fi
+            done
+          }
+
+          # Prints the status of service $1 and, unless it connected, where its logs are. Sets pending=1 while it has
+          # not connected yet. Only the agent log lines that its current process (matched by "[pid: <pid>, ") wrote
+          # since it started count, read from the agent log files modified since then.
+          check_service() {
+            local sn=$1
+            local pid=$(systemctl show --property MainPID $sn 2>/dev/null | sed 's/MainPID=//')
+            if [[ -z "$pid" || "$pid" == "0" ]]; then
+              echo "  ${sn}: not running"
+              return
+            fi
+            local home=$(env_of $pid CORECLR_NEW_RELIC_HOME CORECLR_NEWRELIC_HOME)
+            home=${home:-/usr/local/newrelic-dotnet-agent}
+            local log_dir=$(env_of $pid NEW_RELIC_LOG_DIRECTORY NEWRELIC_LOG_DIRECTORY)
+            if [[ -z "$log_dir" ]]; then
+              log_dir=$(sed -n -e 's/<!--.*-->//g' -e 's/.*<log [^>]*directory="\([^"]*\)".*/\1/p' "${home}/newrelic.config" 2>/dev/null | head -n 1)
+            fi
+            log_dir=${log_dir:-${home}/logs}
+            local profiler_dir=$(env_of $pid NEW_RELIC_PROFILER_LOG_DIRECTORY NEWRELIC_PROFILER_LOG_DIRECTORY NEW_RELIC_LOG_DIRECTORY NEWRELIC_LOG_DIRECTORY)
+            local profiler_log="${profiler_dir:-${home}/logs}/NewRelic.Profiler.${pid}.log"
+            # The process start time in UTC, the time zone of the agent log timestamps
+            local elapsed=$(ps -o etimes= -p $pid 2>/dev/null | tr -d ' ')
+            local start_epoch=0
+            local started=""
+            if [[ -n "$elapsed" ]]; then
+              start_epoch=$(( $(date +%s) - elapsed ))
+              started=$(date -u -d "@${start_epoch}" '+%Y-%m-%d %H:%M:%S')
+            fi
+            local connected=0
+            local failed=0
+            local agent_log=""
+            local files=$(sudo find "$log_dir" -maxdepth 1 -name 'newrelic_agent_*.log' ! -name '*_audit.log' -newermt "@$(( start_epoch - 1 ))" 2>/dev/null)
+            # One file per line, so that a log directory with spaces works
+            local IFS=$'\n'
+            for f in $files; do
+              # Entries look like "2026-12-16 10:00:00,123 NewRelic   INFO: [pid: 1234, tid: 7] Agent fully connected."
+              # The timestamp starts 41 characters before "[pid:". Processes share a log file and their entries can end up
+              # on one line, so only keep the text from this process's "[pid:" up to the start of the next entry.
+              found=$(sudo awk -v p="[pid: ${pid}, " -v started="$started" '{
+                i = index($0, p)
+                if (i <= 41 || substr($0, i - 41, 19) < started) next
+                rest = substr($0, i)
+                j = index(substr(rest, 2), " NewRelic ")
+                if (j > 23) rest = substr(rest, 1, j - 23)
+                print rest
+              }' "$f" 2>/dev/null)
+              [[ -n "$found" ]] || continue
+              agent_log="$f"
+              echo "$found" | grep -qF "Agent fully connected." && connected=1
+              echo "$found" | grep -qF "Unable to connect to the New Relic service" && failed=1
+            done
+            if [[ "$connected" == "1" ]]; then
+              echo "  ${sn}: connected"
+              return
+            fi
+            pending=1
+            if [[ -z "$agent_log" ]]; then
+              echo "  ${sn}: not connected, the agent has not started in this process yet (it starts on the first instrumented request)"
+              echo "    Agent log: none written by this process in ${log_dir}"
+            elif [[ "$failed" == "1" ]]; then
+              echo "  ${sn}: not connected, the agent reported a connection error"
+              echo "    Agent log: ${agent_log}"
+            else
+              echo "  ${sn}: not connected yet"
+              echo "    Agent log: ${agent_log}"
+            fi
+            if [[ -f "$profiler_log" ]]; then
+              echo "    Profiler log: ${profiler_log}"
+            else
+              echo "    Profiler log: not found (${profiler_log}), the profiler may not have loaded"
+            fi
+          }
+
+          services=$(cat "{{.DOTNET_WORK_DIR}}/dotnet_services.txt")
+          report="{{.DOTNET_WORK_DIR}}/agent_status.txt"
+          deadline=$(( $(date +%s) + 90 ))
+          echo "Waiting up to 90 seconds for the .NET agent to connect"
+          # Each pass writes the status of every service. After the deadline, stop, keeping the last complete pass.
+          while :; do
+            pending=0
+            timed_out=0
+            : > "${report}.next"
+            for sn in $services; do
+              if [[ -s "$report" && $(date +%s) -ge $deadline ]]; then
+                timed_out=1
+                break
+              fi
+              check_service $sn >> "${report}.next"
+            done
+            if [[ "$timed_out" == "1" ]]; then
+              break
+            fi
+            mv "${report}.next" "$report"
+            if [[ "$pending" == "0" || $(date +%s) -ge $deadline ]]; then
+              break
+            fi
+            sleep 5
+          done
+
+          echo ".NET agent status:"
+          cat "$report"
 
     # Runs as a defer, so it prints nothing: the CLI reports the last output line as the failure reason.
     cleanup_temp_files:

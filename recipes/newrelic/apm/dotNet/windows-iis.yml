@@ -68,6 +68,7 @@ install:
         - task: start
         - task: cli_validate
         - task: ensure_sites_started
+        - task: report_agent_status
 
     # Shows a warning that IIS will restart, then prompts to continue unless NEW_RELIC_ASSUME_YES=true.
     # Exits 130 if the user declines.
@@ -678,4 +679,115 @@ install:
             Get-WebURL "IIS:\Sites\*" | Out-Null
           }
           catch {}
+          '
+
+    # Informational only: reports, for each started IIS site, whether the .NET agent in its worker process (or, for
+    # out-of-process ASP.NET Core, the child process of the worker) connected to New Relic, and where the agent and
+    # profiler logs are if it did not. An agent that does not connect (for example, because the license key is not
+    # valid) does not fail the install. Waits up to 90 seconds in total.
+    report_agent_status:
+      ignore_error: true
+      cmds:
+        - |
+          powershell -command '
+          Import-Module WebAdministration -ErrorAction SilentlyContinue
+          $logDir = [Environment]::GetEnvironmentVariable("NEW_RELIC_LOG_DIRECTORY", "Machine")
+          if (-not $logDir) { $logDir = [Environment]::GetEnvironmentVariable("NEWRELIC_LOG_DIRECTORY", "Machine") }
+          # The profiler does not read newrelic.config, only the environment
+          $profilerDir = [Environment]::GetEnvironmentVariable("NEW_RELIC_PROFILER_LOG_DIRECTORY", "Machine")
+          if (-not $profilerDir) { $profilerDir = [Environment]::GetEnvironmentVariable("NEWRELIC_PROFILER_LOG_DIRECTORY", "Machine") }
+          if (-not $profilerDir) { $profilerDir = $logDir }
+          if (-not $profilerDir) { $profilerDir = Join-Path $env:ProgramData "New Relic\.NET Agent\Logs" }
+          if (-not $logDir) {
+            try {
+              [xml]$config = Get-Content (Join-Path $env:ProgramData "New Relic\.NET Agent\newrelic.config") -ErrorAction Stop
+              $logDir = $config.configuration.log.directory
+            }
+            catch {}
+          }
+          if (-not $logDir) { $logDir = Join-Path $env:ProgramData "New Relic\.NET Agent\Logs" }
+
+          # The agent log text that process $procId wrote since it started, from the given files. Entries look like
+          # "2026-12-16 10:00:00,123 NewRelic   INFO: [pid: 1234, tid: 7] Agent fully connected." and the timestamp
+          # starts 41 characters before "[pid:". Processes can share a log file and their entries can end up on one
+          # line, so only keep the text from this process "[pid:" up to the start of the next entry.
+          function Get-ProcessLogText($files, $procId, $started) {
+            $tag = "[pid: $procId, "
+            foreach ($m in @(Select-String -Path $files -SimpleMatch -Pattern $tag -ErrorAction SilentlyContinue)) {
+              $line = $m.Line
+              $i = $line.IndexOf($tag)
+              if ($i -lt 41 -or [string]::CompareOrdinal($line.Substring($i - 41, 19), $started) -lt 0) { continue }
+              $rest = $line.Substring($i)
+              $j = $rest.IndexOf(" NewRelic ", 1)
+              if ($j -gt 23) { $rest = $rest.Substring(0, $j - 23) }
+              [pscustomobject]@{ Path = $m.Path; Text = $rest }
+            }
+          }
+
+          # The status lines for $site. Sets $script:pending while its agent has not connected yet.
+          function Get-SiteStatus($site) {
+            $workers = @(Get-ChildItem "IIS:\AppPools\$($site.applicationPool)\WorkerProcesses" -ErrorAction SilentlyContinue | ForEach-Object { $_.processId })
+            if ($workers.Count -eq 0) {
+              $script:pending = $true
+              return @("  $($site.Name): not connected, no worker process is running (it starts on the first request)")
+            }
+            # Out-of-process ASP.NET Core apps run in a child process of the worker process
+            $procIds = @($workers) + @($workers | ForEach-Object { Get-CimInstance Win32_Process -Filter "ParentProcessId=$_" -ErrorAction SilentlyContinue | ForEach-Object { $_.ProcessId } })
+            $all = @(Get-ChildItem -Path $logDir -Filter "newrelic_agent_*.log" -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike "*_audit.log" })
+            # .NET Framework sites in a shared app pool each have their own log, named after the IIS application path
+            $own = @($all | Where-Object { $_.Name -like "newrelic_agent__LM_W3SVC_$($site.id)_ROOT*" })
+            $connected = $false
+            $failed = $false
+            $agentLogs = @()
+            $profilerLogs = @()
+            foreach ($procId in $procIds) {
+              $start = (Get-Process -Id $procId -ErrorAction SilentlyContinue).StartTime
+              if (-not $start) { continue }
+              $started = $start.ToUniversalTime().ToString("yyyy-MM-dd HH:mm:ss")
+              # The LastWriteTime that Get-ChildItem returns can be stale for a file that a process holds open, so ask the file system
+              $recentOwn = @($own | Where-Object { [IO.File]::GetLastWriteTime($_.FullName) -ge $start.AddSeconds(-1) })
+              $recentAll = @($all | Where-Object { [IO.File]::GetLastWriteTime($_.FullName) -ge $start.AddSeconds(-1) })
+              $entries = @()
+              if ($recentOwn.Count -gt 0) { $entries = @(Get-ProcessLogText $recentOwn.FullName $procId $started) }
+              if ($entries.Count -eq 0 -and $recentAll.Count -gt 0) { $entries = @(Get-ProcessLogText $recentAll.FullName $procId $started) }
+              if ($entries | Where-Object { $_.Text.Contains("Agent fully connected.") }) { $connected = $true }
+              if ($entries | Where-Object { $_.Text.Contains("Unable to connect to the New Relic service") }) { $failed = $true }
+              $agentLogs += @($entries | ForEach-Object { $_.Path })
+              $profilerLog = Join-Path $profilerDir "NewRelic.Profiler.$procId.log"
+              if (Test-Path $profilerLog) { $profilerLogs += $profilerLog }
+            }
+            if ($connected) { return @("  $($site.Name): connected") }
+            $script:pending = $true
+            $agentLogs = @($agentLogs | Select-Object -Unique)
+            if ($agentLogs.Count -eq 0) {
+              $lines = @("  $($site.Name): not connected, the agent has not started in this process yet (it starts on the first instrumented request)", "    Agent log: none written by the worker process in $logDir")
+            }
+            elseif ($failed) { $lines = @("  $($site.Name): not connected, the agent reported a connection error") + @($agentLogs | ForEach-Object { "    Agent log: $_" }) }
+            else { $lines = @("  $($site.Name): not connected yet") + @($agentLogs | ForEach-Object { "    Agent log: $_" }) }
+            if ($profilerLogs.Count -gt 0) { $lines += @($profilerLogs | ForEach-Object { "    Profiler log: $_" }) }
+            else { $lines += "    Profiler log: not found in $profilerDir (NewRelic.Profiler.<pid>.log), the profiler may not have loaded" }
+            return $lines
+          }
+
+          $sites = @(Get-ChildItem IIS:\Sites -ErrorAction SilentlyContinue | Where-Object { $_.State -eq "Started" -and ($_.bindings.Collection | Where-Object { $_.protocol -like "http*" }) })
+          Write-Host "Waiting up to 90 seconds for the .NET agent to connect"
+          $deadline = (Get-Date).AddSeconds(90)
+          # Each pass gets the status of every site. After the deadline, stop, keeping the last complete pass.
+          $report = $null
+          while ($true) {
+            $script:pending = $false
+            $pass = @()
+            $timedOut = $false
+            foreach ($site in $sites) {
+              if ($report -and (Get-Date) -ge $deadline) { $timedOut = $true; break }
+              $pass += Get-SiteStatus $site
+            }
+            if ($timedOut) { break }
+            $report = $pass
+            if (-not $script:pending -or (Get-Date) -ge $deadline) { break }
+            Start-Sleep -Seconds 5
+          }
+
+          Write-Host ".NET agent status:"
+          $report | ForEach-Object { Write-Host $_ }
           '
