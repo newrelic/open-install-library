@@ -165,7 +165,7 @@ install:
           fi
         - |
           # Map of tool names to the associated error code
-          required_tools_and_error_codes="grep:10 sed:11 awk:12 cat:13 tee:14"
+          required_tools_and_error_codes="grep:10 sed:11 awk:12 cat:13 tee:14 curl:17"
 
           for tuple in $required_tools_and_error_codes; do
             tool=$(echo ${tuple} |cut -d':' -f1)
@@ -196,6 +196,26 @@ install:
     setup_repo:
       cmds:
         - |
+          # Downloads URL $1 to file $2. On failure, the last line printed names the URL and curl's error.
+          download() {
+            local url=$1 dest=$2 errfile rc=0
+            # curl's error goes to a file: the task shell gives err=$(curl ...) no exit status
+            errfile=$(mktemp)
+            curl -fsSL --retry 3 -o "$dest" "$url" 2>"$errfile" || rc=$?
+            if [[ $rc -ne 0 ]]
+            then
+              echo "Could not download ${url}: $(tail -n 1 "$errfile")" >&2
+              rm -f "$errfile"
+              # curl exit code 23 is a failure to write the local file
+              if [[ $rc -eq 23 ]]
+              then
+                exit 26
+              fi
+              exit 25
+            fi
+            rm -f "$errfile"
+          }
+
           IS_YUM_INSTALLED=$(which yum 2>&1 || true)
           IS_ZYPPER_INSTALLED=$(which zypper 2>/dev/null || true)
           IS_APT_INSTALLED=$(which apt-get 2>/dev/null || true)
@@ -248,12 +268,16 @@ install:
               exit 42
             fi
 
-            AGENT_VERSION=$(curl -fsS --retry 3 {{.NEW_RELIC_DOWNLOAD_URL}}dot_net_agent/latest_release/ \
-              | grep -oE 'newrelic-dotnet-agent_[0-9]+\.[0-9]+\.[0-9]+_arm64\.tar\.gz' \
+            # The version listing and the release data are read from a private temp dir, so nothing
+            # else on the host can change them between the download and the check.
+            META_TMP=$(mktemp -d)
+            download "{{.NEW_RELIC_DOWNLOAD_URL}}dot_net_agent/latest_release/" "${META_TMP}/latest_release.html"
+            AGENT_VERSION=$(grep -oE 'newrelic-dotnet-agent_[0-9]+\.[0-9]+\.[0-9]+_arm64\.tar\.gz' "${META_TMP}/latest_release.html" \
               | sed -E 's/^newrelic-dotnet-agent_//; s/_arm64\.tar\.gz$//' \
               | sort -uV | tail -n 1)
             if [[ -z "$AGENT_VERSION" ]]
             then
+              rm -rf "${META_TMP}"
               echo "Could not determine the latest .NET agent version, so the ARM64 download can't be verified." >&2
               exit 28
             fi
@@ -261,10 +285,11 @@ install:
             TARBALL_NAME="newrelic-dotnet-agent_${AGENT_VERSION}_arm64.tar.gz"
             # Each file is recorded on its own line as "file name": "hash". The versioned file name
             # appears once in the whole file, so no JSON parser is needed.
-            EXPECTED_SHA256=$(curl -fsSL --retry 3 "{{.DOTNET_RELEASE_DATA_URL}}" \
-              | grep -oE "\"$(echo "$TARBALL_NAME" | sed 's/\./\\./g')\": *\"[0-9A-Fa-f]{64}\"" \
+            download "{{.DOTNET_RELEASE_DATA_URL}}" "${META_TMP}/download-site-hashes.json"
+            EXPECTED_SHA256=$(grep -oE "\"$(echo "$TARBALL_NAME" | sed 's/\./\\./g')\": *\"[0-9A-Fa-f]{64}\"" "${META_TMP}/download-site-hashes.json" \
               | grep -oE '[0-9A-Fa-f]{64}' \
               | tr 'A-F' 'a-f' | sort -u)
+            rm -rf "${META_TMP}"
             if [[ -z "$EXPECTED_SHA256" || "$(echo "$EXPECTED_SHA256" | wc -l)" -ne 1 ]]
             then
               echo "Looked for the SHA-256 of ${TARBALL_NAME} in {{.DOTNET_RELEASE_DATA_URL}}" >&2
@@ -272,8 +297,7 @@ install:
               exit 28
             fi
 
-            curl -fsSL --retry 3 {{.NEW_RELIC_DOWNLOAD_URL}}dot_net_agent/latest_release/${TARBALL_NAME} -o {{.DOTNET_WORK_DIR}}/newrelic-dotnet-agent_arm64.tar.gz \
-              || { echo "Failed to download ${TARBALL_NAME}." >&2; exit 25; }
+            download "{{.NEW_RELIC_DOWNLOAD_URL}}dot_net_agent/latest_release/${TARBALL_NAME}" "{{.DOTNET_WORK_DIR}}/newrelic-dotnet-agent_arm64.tar.gz"
             ACTUAL_SHA256=$(sha256sum {{.DOTNET_WORK_DIR}}/newrelic-dotnet-agent_arm64.tar.gz | awk '{print $1}')
             if [[ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]]
             then
@@ -296,12 +320,12 @@ install:
             # gpgkey= is pointed at that verified copy. The published file lists the key URLs
             # itself, and without this a key it lists could be imported without being checked.
             KEY_TMP=$(mktemp -d)
-            curl -fsS --retry 3 -o "${KEY_TMP}/NEWRELIC_APT_2DAD550E.public" {{.NEW_RELIC_DOWNLOAD_URL}}NEWRELIC_APT_2DAD550E.public
+            download "{{.NEW_RELIC_DOWNLOAD_URL}}NEWRELIC_APT_2DAD550E.public" "${KEY_TMP}/NEWRELIC_APT_2DAD550E.public"
             verify_signing_key "${KEY_TMP}/NEWRELIC_APT_2DAD550E.public"
             sudo install -D -m 644 "${KEY_TMP}/NEWRELIC_APT_2DAD550E.public" /etc/pki/rpm-gpg/RPM-GPG-KEY-newrelic-dotnet-agent
 
             REPO_TMP=$(mktemp -d)
-            curl -fsS --retry 3 https://download.newrelic.com/dot_net_agent/yum/newrelic-dotnet-agent.repo -o "${REPO_TMP}/newrelic-dotnet-agent.repo"
+            download https://download.newrelic.com/dot_net_agent/yum/newrelic-dotnet-agent.repo "${REPO_TMP}/newrelic-dotnet-agent.repo"
             sed -i \
               -e 's/\r$//' \
               -e 's/\$basearch/x86_64/g' \
@@ -364,7 +388,7 @@ install:
             # source is written only after that, so a failed check leaves no source without its keyring.
             # --batch --yes keeps gpg from prompting (and failing without a tty) when the output exists.
             KEY_TMP=$(mktemp -d)
-            wget -q -O "${KEY_TMP}/newrelic-apt.public" {{.NEW_RELIC_DOWNLOAD_URL}}NEWRELIC_APT_2DAD550E.public
+            download "{{.NEW_RELIC_DOWNLOAD_URL}}NEWRELIC_APT_2DAD550E.public" "${KEY_TMP}/newrelic-apt.public"
             verify_signing_key "${KEY_TMP}/newrelic-apt.public"
             gpg --batch --yes --dearmor -o "${KEY_TMP}/newrelic-apt.gpg" "${KEY_TMP}/newrelic-apt.public"
             sudo install -m 644 "${KEY_TMP}/newrelic-apt.gpg" /usr/share/keyrings/newrelic-apt.gpg
@@ -384,14 +408,14 @@ install:
             # is pointed at that verified copy. The published file lists the key URLs itself, and
             # without this yum could import a key it lists without it being checked.
             KEY_TMP=$(mktemp -d)
-            curl -fsS --retry 3 -o "${KEY_TMP}/NEWRELIC_APT_2DAD550E.public" {{.NEW_RELIC_DOWNLOAD_URL}}NEWRELIC_APT_2DAD550E.public
+            download "{{.NEW_RELIC_DOWNLOAD_URL}}NEWRELIC_APT_2DAD550E.public" "${KEY_TMP}/NEWRELIC_APT_2DAD550E.public"
             verify_signing_key "${KEY_TMP}/NEWRELIC_APT_2DAD550E.public"
             sudo install -D -m 644 "${KEY_TMP}/NEWRELIC_APT_2DAD550E.public" /etc/pki/rpm-gpg/RPM-GPG-KEY-newrelic-dotnet-agent
             sudo rpm --import "${KEY_TMP}/NEWRELIC_APT_2DAD550E.public"
             rm -rf "${KEY_TMP}"
             # -f fails on an HTTP error instead of writing the error page over the existing .repo file
             REPO_TMP=$(mktemp -d)
-            curl -fsS --retry 3 https://download.newrelic.com/dot_net_agent/yum/newrelic-dotnet-agent.repo -o "${REPO_TMP}/newrelic-dotnet-agent.repo"
+            download https://download.newrelic.com/dot_net_agent/yum/newrelic-dotnet-agent.repo "${REPO_TMP}/newrelic-dotnet-agent.repo"
             sed -i \
               -e 's/\r$//' \
               -e 's|^gpgkey=.*|gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-newrelic-dotnet-agent|' \
