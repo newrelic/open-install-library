@@ -107,6 +107,7 @@ install:
         - task: verify_continue
         - task: assert_pre_req
         - task: find_dotnet_services
+        - task: skip_other_profilers
         - task: setup_repo
         # Runs when this task exits, success or failure. Restarts the services if a later step failed after stopping them.
         - defer: { task: restore_services_on_failure }
@@ -192,6 +193,54 @@ install:
       cmds:
         - *dotnet_discovery
         - echo "Done finding .NET services"
+
+    # The .NET runtime loads only one profiler, and the New Relic drop-in sets CORECLR_PROFILER.
+    # So a service that another product's profiler instruments is skipped (and not restarted),
+    # instead of silently replacing that profiler. This reads the environment of the running
+    # process, which covers everything that can set it: the unit and its drop-ins, EnvironmentFile=,
+    # the service manager's environment, and a wrapper script that exports it before exec dotnet.
+    # On a rerun the process already has New Relic's profiler, so it isn't skipped.
+    # The task runs before stop, while the services still run.
+    skip_other_profilers:
+      cmds:
+        - |
+          NR_PROFILER="{36032161-FFC0-4B61-B559-F6C5D41BAE5A}"
+          services=""
+          for sn in $(cat "{{.DOTNET_WORK_DIR}}/dotnet_services.txt"); do
+            # Keep only the variables later tasks need (configure checks NEW_RELIC_APP_NAME), since
+            # the process environment can hold other secrets.
+            snapshot="{{.DOTNET_WORK_DIR}}/environ.${sn}"
+            pid=$(systemctl show -p MainPID --value "$sn" 2>/dev/null || true)
+            if [[ -n "$pid" && "$pid" != "0" ]] && sudo test -r "/proc/${pid}/environ"
+            then
+              sudo cat "/proc/${pid}/environ" | tr '\0' '\n' \
+                | grep -E '^(CORECLR_ENABLE_PROFILING|CORECLR_PROFILER|NEW_RELIC_APP_NAME)=' > "$snapshot" || true
+            else
+              # The process is gone: fall back to the unit's Environment= settings. systemctl quotes a
+              # value that has spaces, so a name is cut at the first space (only its presence matters).
+              systemctl show -p Environment --value "$sn" 2>/dev/null \
+                | grep -oE '(CORECLR_ENABLE_PROFILING|CORECLR_PROFILER|NEW_RELIC_APP_NAME)=[^" ]*' > "$snapshot" || true
+            fi
+            enabled=$(sed -n 's/^CORECLR_ENABLE_PROFILING=//p' "$snapshot" | tail -n 1)
+            other=$(sed -n 's/^CORECLR_PROFILER=//p' "$snapshot" | tail -n 1)
+            if [[ "$enabled" != "1" || -z "$other" || "${other^^}" == "$NR_PROFILER" ]]
+            then
+              other=""
+            fi
+            if [[ -n "$other" ]]
+            then
+              echo "Skipping ${sn}: it sets CORECLR_PROFILER=${other}, the profiler of another product. The .NET runtime loads only one profiler, so the New Relic agent would replace it. To use New Relic for this service, remove that setting and run the installer again." >&2
+            else
+              services="${services} ${sn}"
+            fi
+          done
+
+          if [[ -z "$services" ]]
+          then
+            echo "Every .NET service found already uses the profiler of another product, so the New Relic .NET agent was not installed. The .NET runtime loads only one profiler. To use New Relic, remove the other CORECLR_PROFILER setting and run the installer again." >&2
+            exit 142
+          fi
+          printf '%s\n' $services > "{{.DOTNET_WORK_DIR}}/dotnet_services.txt"
 
     # Repository, key, and package download happen before any services are stopped,
     # so a network or key failure leaves the customer's services running.
@@ -481,10 +530,11 @@ install:
             rm -rf "${REPO_TMP}"
             sudo yum makecache -q
             # Download the package now so install doesn't need the network. On a rerun the agent is
-            # already installed, and install --downloadonly does nothing; reinstall fails if it isn't.
+            # already installed and the install task upgrades it in place, so download the upgrade
+            # (nothing, if it is current). upgrade fails if the agent isn't installed.
             if rpm -q newrelic-dotnet-agent > /dev/null 2>&1
             then
-              sudo yum reinstall -y -q --downloadonly newrelic-dotnet-agent
+              sudo yum upgrade -y -q --downloadonly newrelic-dotnet-agent
             else
               sudo yum install -y -q --downloadonly newrelic-dotnet-agent
             fi
@@ -501,6 +551,9 @@ install:
           done
         - echo "Done stopping services"
 
+    # Removes only the legacy newrelic-netcore20-agent package. An installed newrelic-dotnet-agent
+    # is upgraded in place by the install task, and the drop-in is kept by the configure task, so a
+    # rerun keeps the customer's changes to newrelic.config and the drop-in.
     remove_any_previous:
       ignore_error: true
       cmds:
@@ -515,25 +568,12 @@ install:
           elif [[ -n "$IS_ZYPPER_INSTALLED" ]]
           then
             sudo ZYPP_LOCK_TIMEOUT=300 zypper -n remove newrelic-netcore20-agent >/dev/null 2>&1 || true
-            sudo ZYPP_LOCK_TIMEOUT=300 zypper -n remove newrelic-dotnet-agent >/dev/null 2>&1 || true
           elif [[ -z "$IS_YUM_INSTALLED" ]]
           then
             sudo DEBIAN_FRONTEND=noninteractive dpkg -r newrelic-netcore20-agent >/dev/null 2>&1 || true
-            sudo DEBIAN_FRONTEND=noninteractive dpkg -r newrelic-dotnet-agent >/dev/null 2>&1 || true
           else
             sudo yum remove newrelic-netcore20-agent -y >/dev/null 2>&1 || true
-            sudo yum remove newrelic-dotnet-agent -y >/dev/null 2>&1 || true
           fi
-
-        - |
-          for sn in `cat {{.DOTNET_WORK_DIR}}/dotnet_services.txt`; do
-            if [[ -f "/etc/systemd/system/$sn.d/nr_dotnet_agent_env.conf" ]]
-            then
-              sudo rm -f /etc/systemd/system/$sn.d/nr_dotnet_agent_env.conf
-            fi
-
-            sudo rmdir /etc/systemd/system/$sn.d >/dev/null 2>&1 || true
-          done
         - echo "Done removing previous versions of the agent"
 
     install:
@@ -643,10 +683,13 @@ install:
               exit 27
             }
 
-            # The repository was set up and the package downloaded in setup_repo
+            # The repository was set up and the package downloaded in setup_repo. An installed agent
+            # is upgraded in place. newrelic.config is a conffile: if the customer changed it and the
+            # new version changes it too, dpkg would prompt (and fail without a terminal), so keep the
+            # customer's file. dpkg saves the new default next to it as newrelic.config.dpkg-dist.
             # The services are stopped by now, so a held lock is waited out for at most about 90s
             # (10 attempts of a 6s lock timeout and a 3s delay) before reporting it.
-            run_apt_with_retry --lock-timeout 6 install newrelic-dotnet-agent -y -qq > /dev/null
+            run_apt_with_retry --lock-timeout 6 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold install newrelic-dotnet-agent -y -qq > /dev/null
           else
             sudo yum install newrelic-dotnet-agent -q -y
           fi
@@ -655,31 +698,146 @@ install:
     configure:
       cmds:
         - |
+          # Prints the first <application><name> of a newrelic.config, unless it is the package default
+          config_app_name() {
+            sudo cat "$1" 2>/dev/null | tr '\r\n' '  ' \
+              | sed -e 's/<!--\([^-]\|-[^-]\)*-->//g' \
+              | grep -o '<application[[:space:]>].*' | sed 's|</application>.*||' \
+              | grep -o '<name>[^<]*</name>' | sed -e 's/<[^>]*>//g' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
+              | grep -v -x -e '' -e 'My Application' | head -n 1
+          }
+
           for sn in `cat {{.DOTNET_WORK_DIR}}/dotnet_services.txt`; do
-            if [[ ! -d "/etc/systemd/system/${sn}.d" ]]
-            then
-              sudo mkdir -p "/etc/systemd/system/${sn}.d"
+            dropin_dir="/etc/systemd/system/${sn}.d"
+            dropin="${dropin_dir}/nr_dotnet_agent_env.conf"
+            env_file="${dropin_dir}/nr_dotnet_agent.env"
+            sudo mkdir -p "$dropin_dir"
+
+            # The license key goes in an EnvironmentFile= that only root can read. Environment=
+            # settings are readable by any local user (systemctl show -p Environment), but the
+            # contents of an EnvironmentFile= are not. Create the file empty with mode 600 before
+            # writing the key, so it is never world-readable.
+            sudo install -m 600 -o root -g root /dev/null "$env_file"
+            printf 'NEW_RELIC_LICENSE_KEY=%s\n' "{{.NEW_RELIC_LICENSE_KEY}}" | sudo tee "$env_file" >/dev/null
+
+            nr_region="{{.NEW_RELIC_REGION}}"
+            staging=0
+            if [[ "${nr_region^^}" == "STAGING" ]]; then
+              staging=1
             fi
-            # The drop-in holds the license key, so only root may read it. Create it empty with
-            # mode 600 before writing the key, so it is never world-readable.
-            sudo install -m 600 -o root -g root /dev/null "/etc/systemd/system/${sn}.d/nr_dotnet_agent_env.conf"
-            cat << EOF | sudo tee "/etc/systemd/system/${sn}.d/nr_dotnet_agent_env.conf" >/dev/null
+            staging_host='Environment="NEW_RELIC_HOST=staging-collector.newrelic.com"'
+
+            # A rerun keeps the existing drop-in and its customer edits. It only moves the license key
+            # that older versions of this recipe wrote into the drop-in to the EnvironmentFile=, and
+            # adds or removes the staging collector line this recipe writes so it matches the region
+            # (a NEW_RELIC_HOST the customer set is kept).
+            if [[ -f "$dropin" ]]
+            then
+              # Contract with the rollback in the start task (NR-631241): this marker says the drop-in
+              # existed before this run and holds customer settings, so a rollback renames it to
+              # nr_dotnet_agent_env.conf.disabled instead of deleting it, and keeps nr_dotnet_agent.env,
+              # so renaming the drop-in back restores a working agent with its license key.
+              touch "{{.DOTNET_WORK_DIR}}/kept_dropin.${sn}"
+              updated=$(sudo cat "$dropin" \
+                | sed -E '/^[[:space:]]*Environment="?NEW_RELIC_LICENSE_KEY=[^"[:space:]]*"?[[:space:]]*$/d' \
+                | awk -v staging="$staging" -v host="$staging_host" '
+                    !staging && $0 == host { next }
+                    /NEW_RELIC_HOST=/ { has_host = 1 }
+                    { print }
+                    END { if (staging && !has_host) print host }' \
+                | awk -v line="EnvironmentFile=-${env_file}" -v env="$env_file" '
+                    $0 ~ "^[[:space:]]*EnvironmentFile=-?" env { done = 1 }
+                    { lines[NR] = $0 }
+                    END {
+                      for (i = 1; i <= NR; i++) {
+                        print lines[i]
+                        if (!done && lines[i] ~ /^[[:space:]]*\[Service\][[:space:]]*$/) { print line; done = 1 }
+                      }
+                      if (!done) { print "[Service]"; print line }
+                    }')
+              if [[ "$updated" != "$(sudo cat "$dropin")" ]]
+              then
+                printf '%s\n' "$updated" | sudo tee "$dropin" >/dev/null
+              fi
+              # Once the drop-in has no key, it doesn't need to be private (systemd warns about unit files that aren't world-readable)
+              if ! sudo grep -q 'NEW_RELIC_LICENSE_KEY=' "$dropin"
+              then
+                sudo chmod 644 "$dropin"
+              fi
+              echo "Kept the existing New Relic settings in ${dropin}"
+              continue
+            fi
+
+            # Keep an app name the customer already set: the agent prefers NEW_RELIC_APP_NAME over
+            # newrelic.config, so setting it would rename an app that already reports. The agent
+            # reads the first newrelic.config it finds in the app's directory, the service's
+            # WorkingDirectory=, and CORECLR_NEWRELIC_HOME. (An app setting NewRelic.AppName in
+            # appsettings.json has priority over NEW_RELIC_APP_NAME, so it needs no check.)
+            # skip_other_profilers saved the variables of the running process before stop.
+            app_name_source=""
+            if grep -q '^NEW_RELIC_APP_NAME=' "{{.DOTNET_WORK_DIR}}/environ.${sn}" 2>/dev/null
+            then
+              app_name_source="the environment of the running ${sn}"
+            fi
+            if [[ -z "$app_name_source" ]]
+            then
+              work_dir=$(systemctl show -p WorkingDirectory --value "$sn" 2>/dev/null | sed 's/^[-!]*//')
+              # The app's directory: the first .dll argument of ExecStart= (dotnet app.dll), or the
+              # executable's directory for an apphost or self-contained app
+              exec_argv=$(systemctl show -p ExecStart --value "$sn" 2>/dev/null | sed -n 's/.*argv\[\]=\([^;]*\);.*/\1/p' | head -n 1)
+              app_dir=""
+              for arg in $exec_argv; do
+                if [[ "$arg" == *.dll ]]
+                then
+                  # A relative path is relative to the service's WorkingDirectory= (/ if unset)
+                  if [[ "$arg" != /* ]]
+                  then
+                    arg="${work_dir:-}/${arg}"
+                  fi
+                  app_dir=$(dirname "$arg")
+                  break
+                fi
+              done
+              exec_path=$(printf '%s\n' $exec_argv | head -n 1)
+              if [[ -z "$app_dir" && -n "$exec_path" && "$(basename "$exec_path")" != "dotnet" ]]
+              then
+                app_dir=$(dirname "$exec_path")
+              fi
+              for config in "${app_dir:+${app_dir}/newrelic.config}" "${work_dir:+${work_dir}/newrelic.config}" /usr/local/newrelic-dotnet-agent/newrelic.config; do
+                if [[ -n "$config" ]] && sudo test -f "$config"
+                then
+                  if [[ -n "$(config_app_name "$config")" ]]
+                  then
+                    app_name_source="$config"
+                  fi
+                  break
+                fi
+              done
+            fi
+
+            sudo install -m 644 -o root -g root /dev/null "$dropin"
+            cat << EOF | sudo tee "$dropin" >/dev/null
           [Service]
           Environment="CORECLR_ENABLE_PROFILING=1"
           Environment="CORECLR_PROFILER={36032161-FFC0-4B61-B559-F6C5D41BAE5A}"
           Environment="CORECLR_NEWRELIC_HOME=/usr/local/newrelic-dotnet-agent"
           Environment="CORECLR_PROFILER_PATH=/usr/local/newrelic-dotnet-agent/libNewRelicProfiler.so"
-          Environment="NEW_RELIC_LICENSE_KEY={{.NEW_RELIC_LICENSE_KEY}}"
-          Environment="NEW_RELIC_APP_NAME=${sn}"
+          EnvironmentFile=-${env_file}
           Environment="NEW_RELIC_APPLICATION_LOGGING_ENABLED=true"
           Environment="NEW_RELIC_APPLICATION_LOGGING_FORWARDING_ENABLED=true"
           Environment="NEW_RELIC_LABELS={{.NEW_RELIC_CLI_TAGS}}"
           EOF
 
-            nr_region="{{.NEW_RELIC_REGION}}"
-            if [[ "${nr_region^^}" == "STAGING" ]]; then
+            if [[ -n "$app_name_source" ]]
+            then
+              echo "Keeping the app name of ${sn} that is set in ${app_name_source}"
+            else
+              echo "Environment=\"NEW_RELIC_APP_NAME=${sn}\"" | sudo tee -a "$dropin" >/dev/null
+            fi
+
+            if [[ "$staging" == "1" ]]; then
               echo Detected running in STAGING, configuring agent to report to staging
-              echo "Environment=\"NEW_RELIC_HOST=staging-collector.newrelic.com\"" |sudo tee -a "/etc/systemd/system/${sn}.d/nr_dotnet_agent_env.conf" >/dev/null
+              echo "$staging_host" |sudo tee -a "$dropin" >/dev/null
             fi
 
           done
