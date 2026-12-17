@@ -109,6 +109,7 @@ install:
         - task: find_dotnet_services
         - task: skip_other_profilers
         - task: setup_repo
+        - task: check_agent_version
         # Runs when this task exits, success or failure. Restarts the services if a later step failed after stopping them.
         - defer: { task: restore_services_on_failure }
         - task: stop
@@ -118,6 +119,7 @@ install:
         - task: start
         - task: cli_validate
         - task: ensure_sites_started
+        - task: show_agent_version
         - task: report_agent_status
 
     verify_continue:
@@ -572,6 +574,131 @@ install:
           fi
         - echo "Done setting up the New Relic package repository"
 
+    # Writes the version of the New Relic .NET agent that is installed to installed_agent_version
+    # (empty if it isn't installed). check_agent_version and show_agent_version use it.
+    installed_agent_version:
+      cmds:
+        - |
+          IS_YUM_INSTALLED=$(which yum 2>&1 || true)
+          IS_ZYPPER_INSTALLED=$(which zypper 2>/dev/null || true)
+          IS_APT_INSTALLED=$(which apt-get 2>/dev/null || true)
+          version=""
+          if [[ "$(uname -m)" == "aarch64" && -z "$IS_APT_INSTALLED" ]]
+          then
+            # The tarball has no version file, so read the ProductVersion of the agent's main assembly.
+            # Its version resource is UTF-16, so drop the NUL bytes to search it as text.
+            dll=/usr/local/newrelic-dotnet-agent/NewRelic.Agent.Core.dll
+            if [[ -f "$dll" ]]
+            then
+              version=$(tr -d '\000' < "$dll" | grep -aoE 'ProductVersion[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 | sed 's/^ProductVersion//')
+            fi
+          elif [[ -z "$IS_ZYPPER_INSTALLED" && -z "$IS_YUM_INSTALLED" ]]
+          then
+            if [[ "$(dpkg-query -W -f='${db:Status-Abbrev}' newrelic-dotnet-agent 2>/dev/null)" == ii* ]]
+            then
+              version=$(dpkg-query -W -f='${Version}' newrelic-dotnet-agent)
+            fi
+          elif rpm -q newrelic-dotnet-agent >/dev/null 2>&1
+          then
+            version=$(rpm -q --qf '%{VERSION}' newrelic-dotnet-agent)
+          fi
+          printf '%s\n' "$version" > "{{.DOTNET_WORK_DIR}}/installed_agent_version"
+
+    # Shows the agent version this run installs, before any service is stopped. If an older version is
+    # installed, asks before upgrading it, or only shows both versions when NEW_RELIC_ASSUME_YES=true.
+    # Exits 130 if the user declines the upgrade. If the same version (or a newer one) is installed,
+    # it writes that version to skip_agent_install, and the install task leaves the installed agent as it is.
+    check_agent_version:
+      cmds:
+        - rm -f "{{.DOTNET_WORK_DIR}}/skip_agent_install"
+        - task: installed_agent_version
+        - |
+          IS_YUM_INSTALLED=$(which yum 2>&1 || true)
+          IS_ZYPPER_INSTALLED=$(which zypper 2>/dev/null || true)
+          IS_APT_INSTALLED=$(which apt-get 2>/dev/null || true)
+          installed=$(cat "{{.DOTNET_WORK_DIR}}/installed_agent_version")
+
+          # Asks before upgrading the installed agent to $1, unless NEW_RELIC_ASSUME_YES=true. Exits 130 on N.
+          confirm_upgrade() {
+            NEW_RELIC_ASSUME_YES="{{.NEW_RELIC_ASSUME_YES}}"
+            if [[ "$NEW_RELIC_ASSUME_YES" != "true" ]]; then
+              while :; do
+                echo -n "Do you want to upgrade the .NET Agent from ${installed} to $1 Y/N (default: Y)? "
+                read answer
+                echo ""
+                NEW_RELIC_CONTINUE=$(echo "${answer^^}" | cut -c1-1)
+                if [[ -z "$NEW_RELIC_CONTINUE" ]]; then
+                  NEW_RELIC_CONTINUE="Y"
+                fi
+                if [[ "$NEW_RELIC_CONTINUE" == "N" ]]; then
+                  echo "The .NET Agent ${installed} was not upgraded. Exiting the installation." >&2
+                  exit 130
+                fi
+                if [[ "$NEW_RELIC_CONTINUE" == "Y" ]]; then
+                  break
+                fi
+                echo -e "Please type Y or N only."
+              done
+            fi
+          }
+
+          # The version the package manager installs, from the repository setup_repo refreshed
+          target=""
+          if [[ "$(uname -m)" == "aarch64" && -z "$IS_APT_INSTALLED" ]]
+          then
+            # setup_repo downloaded the tarball, so read the ProductVersion of its main assembly
+            target=$(tar -xzOf "{{.DOTNET_WORK_DIR}}/newrelic-dotnet-agent_arm64.tar.gz" newrelic-dotnet-agent/NewRelic.Agent.Core.dll 2>/dev/null \
+              | tr -d '\000' | grep -aoE 'ProductVersion[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 | sed 's/^ProductVersion//' || true)
+          elif [[ -n "$IS_ZYPPER_INSTALLED" ]]
+          then
+            target=$(LC_ALL=C sudo ZYPP_LOCK_TIMEOUT=300 zypper -n --quiet info newrelic-dotnet-agent 2>/dev/null \
+              | sed -n 's/^Version *: *//p' | head -n 1 || true)
+          elif [[ -z "$IS_YUM_INSTALLED" ]]
+          then
+            target=$(LC_ALL=C apt-cache policy newrelic-dotnet-agent 2>/dev/null | sed -n 's/^ *Candidate: *//p' | head -n 1 || true)
+          else
+            # Lists the installed version and a newer one that is available, if any
+            target=$(LC_ALL=C sudo yum -q list newrelic-dotnet-agent 2>/dev/null \
+              | awk '$1 ~ /^newrelic-dotnet-agent\./ { print $2 }' | sort -V | tail -n 1 || true)
+          fi
+          # Compare the upstream versions: drop an rpm epoch and release
+          target=$(printf '%s' "$target" | sed -E 's/^[0-9]+://; s/-[^-]*$//')
+          if [[ "$target" == "(none)" ]]
+          then
+            target=""
+          fi
+
+          if [[ -z "$target" ]]
+          then
+            echo "Could not determine which version of the New Relic .NET agent will be installed."
+            if [[ -n "$installed" ]]
+            then
+              echo "The New Relic .NET agent ${installed} is installed. It will be upgraded to the latest version."
+              confirm_upgrade "the latest version"
+            fi
+            exit 0
+          fi
+          if [[ -z "$installed" ]]
+          then
+            echo "The New Relic .NET agent ${target} will be installed."
+            exit 0
+          fi
+          if [[ "$installed" == "$target" ]]
+          then
+            echo "The New Relic .NET agent ${installed} is already installed, so it will not be installed again."
+            printf '%s\n' "$installed" > "{{.DOTNET_WORK_DIR}}/skip_agent_install"
+            exit 0
+          fi
+          if [[ "$(printf '%s\n' "$installed" "$target" | sort -V | tail -n 1)" == "$installed" ]]
+          then
+            echo "The New Relic .NET agent ${installed} is installed, which is newer than ${target}, so it will not be changed."
+            printf '%s\n' "$installed" > "{{.DOTNET_WORK_DIR}}/skip_agent_install"
+            exit 0
+          fi
+
+          echo "The New Relic .NET agent ${installed} is installed. It will be upgraded to ${target}."
+          confirm_upgrade "${target}"
+
     stop:
       cmds:
         # Marks that services are down; restore_services_on_failure restarts them if this marker is still present.
@@ -610,6 +737,7 @@ install:
     install:
       cmds:
         - |
+          [[ -f "{{.DOTNET_WORK_DIR}}/skip_agent_install" ]] && { echo "Kept the installed New Relic .NET agent $(cat "{{.DOTNET_WORK_DIR}}/skip_agent_install")"; exit 0; }
           # The same proxy pass-through as in setup_repo (each task cmd runs in its own shell), since
           # yum and zypper can refresh expired repository metadata when they install.
           if [[ -n "${HTTPS_PROXY:-}${https_proxy:-}${HTTP_PROXY:-}${http_proxy:-}" ]]
@@ -749,7 +877,7 @@ install:
           else
             sudo yum install newrelic-dotnet-agent -q -y
           fi
-        - echo "New Relic .NET agent installed"
+        - if [[ ! -f "{{.DOTNET_WORK_DIR}}/skip_agent_install" ]]; then echo "New Relic .NET agent installed"; fi
 
     configure:
       cmds:
@@ -1369,6 +1497,18 @@ install:
 
           echo ".NET agent status:"
           cat "$report"
+
+    # Shows the version of the agent that is installed when the installation ends
+    show_agent_version:
+      ignore_error: true
+      cmds:
+        - task: installed_agent_version
+        - |
+          installed=$(cat "{{.DOTNET_WORK_DIR}}/installed_agent_version" 2>/dev/null || true)
+          if [[ -n "$installed" ]]
+          then
+            echo "The New Relic .NET agent ${installed} is installed."
+          fi
 
     # Runs as a defer, so it prints nothing: the CLI reports the last output line as the failure reason.
     cleanup_temp_files:
