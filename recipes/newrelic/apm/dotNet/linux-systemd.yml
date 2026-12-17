@@ -495,6 +495,7 @@ install:
 
           if [[ -n "$FAILED" ]]
           then
+            DISABLED=""
             for sn in $FAILED; do
               echo "Status and recent log of $sn:" >&2
               sudo systemctl status --no-pager --full --lines 30 $sn >&2 || true
@@ -504,12 +505,15 @@ install:
               then
                 # configure kept this drop-in from an earlier install, possibly with customer edits.
                 # systemd loads only *.conf, so renaming it disables the agent and keeps the file.
-                sudo mv -f "$dropin" "${dropin}.disabled"
-                echo "Your existing drop-in was renamed to ${dropin}.disabled. To restore it, rename it back to ${dropin}." >&2
+                # nr_dotnet_agent.env stays too: the drop-in loads it, so it's inert while disabled.
+                if [[ -f "$dropin" ]] && sudo mv -f "$dropin" "${dropin}.disabled"
+                then
+                  echo "Your existing drop-in was renamed to ${dropin}.disabled. To restore it, rename it back to ${dropin}." >&2
+                  DISABLED="${DISABLED} ${dropin}.disabled"
+                fi
               else
-                sudo rm -f "$dropin"
+                sudo rm -f "$dropin" "/etc/systemd/system/${sn}.d/nr_dotnet_agent.env"
               fi
-              sudo rm -f "/etc/systemd/system/${sn}.d/nr_dotnet_agent.env"
               sudo rmdir "/etc/systemd/system/${sn}.d" >/dev/null 2>&1 || true
             done
             sudo systemctl daemon-reload
@@ -538,6 +542,10 @@ install:
             if [[ -n "$KEPT" ]]
             then
               message="${message} These keep the agent:${KEPT}."
+            fi
+            if [[ -n "$DISABLED" ]]
+            then
+              message="${message} Your existing settings were kept in:${DISABLED}; rename each back to .conf to re-enable the agent."
             fi
             # Keep this the last line printed: the CLI shows it as the failure reason
             echo "$message" >&2
