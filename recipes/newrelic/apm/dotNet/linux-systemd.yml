@@ -709,6 +709,8 @@ install:
             fi
           fi
 
+    # A failed validation only prints a warning, as on Windows: the agent is already installed and the
+    # services were restarted with it, so failing here would report a working install as failed.
     cli_validate:
       # The keys go through the environment, not the command line, where any local user could see them in ps.
       env:
@@ -717,7 +719,13 @@ install:
         NEW_RELIC_ACCOUNT_ID: "{{.NEW_RELIC_ACCOUNT_ID}}"
         NEW_RELIC_LICENSE_KEY: "{{.NEW_RELIC_LICENSE_KEY}}"
       cmds:
-        - sudo --preserve-env=NEW_RELIC_REGION,NEW_RELIC_API_KEY,NEW_RELIC_ACCOUNT_ID,NEW_RELIC_LICENSE_KEY /usr/local/bin/newrelic diagnose validate
+        - |
+          # Task runs each command with errexit on, so catch the exit code with ||
+          validate_code=0
+          sudo --preserve-env=NEW_RELIC_REGION,NEW_RELIC_API_KEY,NEW_RELIC_ACCOUNT_ID,NEW_RELIC_LICENSE_KEY /usr/local/bin/newrelic diagnose validate || validate_code=$?
+          if [ "$validate_code" -ne 0 ]; then
+            echo "Warning: New Relic CLI validation exited with a non-zero code (${validate_code}). The .NET Agent was installed, but reporting data to New Relic could not be confirmed."
+          fi
 
     ensure_sites_started:
       ignore_error: true

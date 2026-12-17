@@ -56,7 +56,6 @@ install:
         - task: verify_continue
         - task: assert_admin_perms
         - task: ensure_strong_crypto
-        - task: assert_required_powershell
         - task: preflight
         - task: download
         - task: verify_download
@@ -89,9 +88,9 @@ install:
           Write-Host "If you are not hosting your .NET application using IIS please see our other installation options:"
           Write-Host "https://docs.newrelic.com/docs/agents/net-agent/installation/install-net-agent-windows/."
           Write-Host ""
-          # If NEW_RELIC_ASSUME_YES is set to true, will not prompt input URL
+          # Prompts unless NEW_RELIC_ASSUME_YES is exactly true, as the Linux recipe does
           $NEW_RELIC_ASSUME_YES = "{{.NEW_RELIC_ASSUME_YES}}"
-          if ($NEW_RELIC_ASSUME_YES -ieq "false") {
+          if ($NEW_RELIC_ASSUME_YES -cne "true") {
             WHILE ($true) {
               Write-Host "Do you want to install the .NET Agent Y/N (default: Y)? " -NoNewLine
               $NEW_RELIC_CONTINUE = $Host.UI.ReadLine()
@@ -120,7 +119,7 @@ install:
           powershell -command '
           $currentPrincipal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
           if (! $currentPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-            Write-Host -ForegroundColor Red "The installation for the .NET Agent on Windows must be run in Powershell with Administrator permissions. Please restart Powershell in Administrator, and re-run the newrelic-cli command."
+            [Console]::Error.WriteLine("The installation for the .NET Agent on Windows must be run in Powershell with Administrator permissions. Please restart Powershell in Administrator, and re-run the newrelic-cli command.")
             exit 131
           }
           '
@@ -177,7 +176,7 @@ install:
 
           $answer = "y"
           $NEW_RELIC_ASSUME_YES = "{{.NEW_RELIC_ASSUME_YES}}"
-          if ($NEW_RELIC_ASSUME_YES -ieq "false") {
+          if ($NEW_RELIC_ASSUME_YES -cne "true") {
             while ($true) {
               Write-Host "Do you want to enable TLS 1.2 for .NET Framework Y/N (default: Y)? " -NoNewLine
               $answer = $Host.UI.ReadLine()
@@ -331,7 +330,7 @@ install:
           }
 
           if (-not $stopped) {
-            Write-Host -ForegroundColor Red "Failed to stop IIS after multiple attempts. Please ensure the World Wide Web Publishing Service (W3SVC) is running and that you have permission to stop it, then re-run the installer."
+            [Console]::Error.WriteLine("Failed to stop IIS after multiple attempts. Please ensure the World Wide Web Publishing Service (W3SVC) is running and that you have permission to stop it, then re-run the installer.")
             exit 134 # failed to stop IIS
           }
           '
@@ -389,22 +388,6 @@ install:
           }
           '
 
-    # Exits 131 if powershell.exe is not available on the system.
-    assert_required_powershell:
-      cmds:
-        - |
-          powershell -command '
-          $powershellEnabled = ""
-          try {
-            $powershellEnabled = Get-Command -All powershell.exe | select Name
-          }
-          catch { }
-          if ($powershellEnabled.Name -ne "powershell.exe") {
-            Write-Host -ForegroundColor Red "Powershell is required. Please start Powershell in Administrator, and re-run the newrelic-cli command."
-            exit 131;
-          }
-          '
-
     # Enables TLS 1.2/1.3 for the download, then downloads the latest agent MSI (using HTTPS_PROXY if set)
     # and checks its SHA-256 against the hash recorded in the agent repository's release-data.
     # Exits with a download-specific error code (24 unknown, 25 web error, 26 file/IO or access error) on failure,
@@ -453,7 +436,7 @@ install:
           }
           catch {
             $baseException = $_.Exception.GetBaseException()
-            Write-Host -ForegroundColor Red "Failed to download New Relic .NET Agent ($($baseException.Message))"
+            [Console]::Error.WriteLine("Failed to download New Relic .NET Agent ($($baseException.Message))")
             $errorCode = 24 # unknown download error
 
             switch ($baseException) {
@@ -654,8 +637,8 @@ install:
           }
           }
           catch {
-            Write-Host -ForegroundColor Red "Failed to configure the New Relic .NET Agent: $($_.Exception.Message)"
-            Write-Host -ForegroundColor Red "This can happen if newrelic.config was not found at the expected location (install may not have completed successfully), or if it could not be read/written due to permissions."
+            # One line, because the CLI shows only the last stderr line as the reason the install failed
+            [Console]::Error.WriteLine("Failed to configure the New Relic .NET Agent: $($_.Exception.Message) This can happen if newrelic.config was not found at the expected location (install may not have completed successfully), or if it could not be read/written due to permissions.")
             exit 136 # failed to configure agent
           }
           '
@@ -696,7 +679,7 @@ install:
           }
 
           if (-not $started) {
-            Write-Host -ForegroundColor Red "Failed to start IIS after multiple attempts. The New Relic .NET Agent was installed, but IIS may not be running. Please start IIS manually (iisreset /start) and verify your sites are running."
+            [Console]::Error.WriteLine("Failed to start IIS after multiple attempts. The New Relic .NET Agent was installed, but IIS may not be running. Please start IIS manually (iisreset /start) and verify your sites are running.")
             exit 135 # failed to start IIS
           }
           '
@@ -746,8 +729,8 @@ install:
             $validateCode = (Start-Process -FilePath "C:\Program Files\New Relic\New Relic CLI\newrelic.exe" -ArgumentList "diagnose","validate" -PassThru -Wait -NoNewWindow -RedirectStandardOutput ".\NUL").ExitCode
           }
           catch {
-            Write-Host -ForegroundColor Red "Failed to launch newrelic.exe to validate the installation: $($_.Exception.Message)"
-            Write-Host -ForegroundColor Red "This can happen if antivirus/endpoint protection software is blocking newrelic.exe, or if the current user lacks permission to execute it."
+            # One line, because the CLI shows only the last stderr line as the reason the install failed
+            [Console]::Error.WriteLine("Failed to launch newrelic.exe to validate the installation: $($_.Exception.Message) This can happen if antivirus/endpoint protection software is blocking newrelic.exe, or if the current user lacks permission to execute it.")
             exit 133 # failed to start CLI validation process
           }
 
