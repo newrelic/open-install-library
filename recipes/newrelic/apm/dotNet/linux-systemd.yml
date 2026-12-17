@@ -357,32 +357,73 @@ install:
             sudo ZYPP_LOCK_TIMEOUT=300 zypper -n --quiet install --force --download-only newrelic-dotnet-agent
           elif [[ -z "$IS_YUM_INSTALLED" ]]
           then
-            # apt-get can transiently fail with exit 100 ("Unable to lock directory
-            # /var/lib/apt/lists/") if another process (e.g. unattended-upgrades,
-            # cloud-init) is holding the apt/dpkg lock. Retry with backoff instead
-            # of failing the whole install on that transient contention.
+            # Runs sudo apt-get with the given arguments. apt-get exits 100 both when another process
+            # (e.g. unattended-upgrades, cloud-init) holds the apt/dpkg lock and for any other error,
+            # so a lock is told apart by apt's message. Only a lock is retried, and reported as a
+            # lock (27) if it is never released; any other failure exits 34 and shows apt's error.
+            # Options, before the apt-get arguments: --lock-timeout <seconds> (default 30) is passed as
+            # DPkg::Lock::Timeout, which makes apt 1.9.11+ wait that long for the dpkg lock on each attempt
+            # (older apt ignores it); --allow-failure shows any other failure and returns its exit code.
             run_apt_with_retry() {
               local max_attempts=10
               local delay=3
               local attempt=1
-              while [ $attempt -le $max_attempts ]; do
-                "$@" && return 0
+              local lock_timeout=30
+              local allow_failure=0
+              local err_file rc first_error
+              while :; do
+                case "$1" in
+                  --allow-failure) allow_failure=1; shift ;;
+                  --lock-timeout) lock_timeout=$2; shift 2 ;;
+                  *) break ;;
+                esac
+              done
+              err_file=$(mktemp)
+              while true; do
+                # "|| rc=$?" keeps the task shell's errexit from exiting on apt's failure
+                rc=0
+                sudo apt-get -o DPkg::Lock::Timeout=${lock_timeout} "$@" 2> "$err_file" || rc=$?
+                if [ $rc -eq 0 ]
+                then
+                  cat "$err_file" >&2
+                  rm -f "$err_file"
+                  return 0
+                fi
+                if [ $rc -ne 100 ] || ! grep -qE 'Could not get lock|Unable to acquire the dpkg frontend lock|Unable to lock|is held by process|is locked by another process' "$err_file"
+                then
+                  if [ $allow_failure -eq 1 ]
+                  then
+                    cat "$err_file" >&2
+                    rm -f "$err_file"
+                    return $rc
+                  fi
+                  # apt's last line is usually a generic summary, so the final line shows its first error.
+                  first_error=$(grep -m 1 '^E:' "$err_file" || tail -n 1 "$err_file")
+                  echo "apt-get error output:" >&2
+                  tail -n 20 "$err_file" >&2
+                  rm -f "$err_file"
+                  echo "apt-get $* failed (exit ${rc}): ${first_error}" >&2
+                  exit 34
+                fi
+                [ $attempt -ge $max_attempts ] && break
                 echo "apt-get is locked by another process, retrying in ${delay}s (attempt ${attempt}/${max_attempts})..." >&2
                 sleep $delay
                 attempt=$((attempt + 1))
               done
-              echo "Giving up: apt-get is still locked by another process after ${max_attempts} attempts." >&2
+              echo "Giving up: apt-get is still locked by another process after ${max_attempts} attempts:" >&2
+              tail -n 5 "$err_file" >&2
+              rm -f "$err_file"
               exit 27
             }
 
             # gpg builds the keyring below, but minimal Debian/Ubuntu installs and container images
             # ship only gpgv. This runs before the New Relic source is written, but a failed earlier
-            # run may have left that source without its keyring, so an update error is tolerated:
-            # apt still refreshes the distro lists, which is all the gnupg install needs.
+            # run may have left that source without its keyring, so an update error other than the lock is
+            # tolerated: apt still refreshes the distro lists, which is all the gnupg install needs.
             if ! command -v gpg >/dev/null 2>&1
             then
-              sudo apt-get update >/dev/null || true
-              run_apt_with_retry sudo apt-get install gnupg -y -qq > /dev/null
+              run_apt_with_retry --allow-failure update >/dev/null || true
+              run_apt_with_retry install gnupg -y -qq > /dev/null
             fi
 
             # Build the keyring in a temp dir so a failed download never touches the existing keyring.
@@ -398,9 +439,14 @@ install:
 
             echo 'deb [signed-by=/usr/share/keyrings/newrelic-apt.gpg] http://apt.newrelic.com/debian/ newrelic non-free' | sudo tee /etc/apt/sources.list.d/newrelic.list > /dev/null
 
-            run_apt_with_retry sudo apt-get -o Acquire::Check-Valid-Until=false update >/dev/null
+            # Refresh only the New Relic source, so a broken or unreachable third-party source on the host
+            # can't fail the install. List-Cleanup=0 keeps apt from deleting the other sources' lists.
+            # Error-Mode=any fails the update when the New Relic source can't be fetched, instead of only
+            # warning, so its error is the one shown (apt versions without it ignore the option).
+            run_apt_with_retry -o Acquire::Check-Valid-Until=false -o Dir::Etc::sourcelist=sources.list.d/newrelic.list \
+              -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 -o APT::Update::Error-Mode=any update >/dev/null
             # --reinstall makes apt download the package even when it is already installed (i.e. on a rerun)
-            run_apt_with_retry sudo apt-get install --download-only --reinstall newrelic-dotnet-agent -y -qq > /dev/null
+            run_apt_with_retry install --download-only --reinstall newrelic-dotnet-agent -y -qq > /dev/null
           else
             # Some yum versions (e.g. Amazon Linux 2) fetch the repository's GPG keys only when they
             # install the package, which needs the network, so import them now. Only the current
@@ -528,23 +574,63 @@ install:
             sudo ZYPP_LOCK_TIMEOUT=300 zypper -n --quiet install newrelic-dotnet-agent
           elif [[ -z "$IS_YUM_INSTALLED" ]]
           then
-            # Same lock-contention retry as in setup_repo (each task cmd runs in its own shell).
+            # Same apt-get wrapper as in setup_repo (each task cmd runs in its own shell).
             run_apt_with_retry() {
               local max_attempts=10
               local delay=3
               local attempt=1
-              while [ $attempt -le $max_attempts ]; do
-                "$@" && return 0
+              local lock_timeout=30
+              local allow_failure=0
+              local err_file rc first_error
+              while :; do
+                case "$1" in
+                  --allow-failure) allow_failure=1; shift ;;
+                  --lock-timeout) lock_timeout=$2; shift 2 ;;
+                  *) break ;;
+                esac
+              done
+              err_file=$(mktemp)
+              while true; do
+                # "|| rc=$?" keeps the task shell's errexit from exiting on apt's failure
+                rc=0
+                sudo apt-get -o DPkg::Lock::Timeout=${lock_timeout} "$@" 2> "$err_file" || rc=$?
+                if [ $rc -eq 0 ]
+                then
+                  cat "$err_file" >&2
+                  rm -f "$err_file"
+                  return 0
+                fi
+                if [ $rc -ne 100 ] || ! grep -qE 'Could not get lock|Unable to acquire the dpkg frontend lock|Unable to lock|is held by process|is locked by another process' "$err_file"
+                then
+                  if [ $allow_failure -eq 1 ]
+                  then
+                    cat "$err_file" >&2
+                    rm -f "$err_file"
+                    return $rc
+                  fi
+                  # apt's last line is usually a generic summary, so the final line shows its first error.
+                  first_error=$(grep -m 1 '^E:' "$err_file" || tail -n 1 "$err_file")
+                  echo "apt-get error output:" >&2
+                  tail -n 20 "$err_file" >&2
+                  rm -f "$err_file"
+                  echo "apt-get $* failed (exit ${rc}): ${first_error}" >&2
+                  exit 34
+                fi
+                [ $attempt -ge $max_attempts ] && break
                 echo "apt-get is locked by another process, retrying in ${delay}s (attempt ${attempt}/${max_attempts})..." >&2
                 sleep $delay
                 attempt=$((attempt + 1))
               done
-              echo "Giving up: apt-get is still locked by another process after ${max_attempts} attempts." >&2
+              echo "Giving up: apt-get is still locked by another process after ${max_attempts} attempts:" >&2
+              tail -n 5 "$err_file" >&2
+              rm -f "$err_file"
               exit 27
             }
 
             # The repository was set up and the package downloaded in setup_repo
-            run_apt_with_retry sudo apt-get install newrelic-dotnet-agent -y -qq > /dev/null
+            # The services are stopped by now, so a held lock is waited out for at most about 90s
+            # (10 attempts of a 6s lock timeout and a 3s delay) before reporting it.
+            run_apt_with_retry --lock-timeout 6 install newrelic-dotnet-agent -y -qq > /dev/null
           else
             sudo yum install newrelic-dotnet-agent -q -y
           fi
