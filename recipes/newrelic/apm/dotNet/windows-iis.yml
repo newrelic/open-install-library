@@ -57,6 +57,7 @@ install:
         - task: assert_admin_perms
         - task: ensure_strong_crypto
         - task: assert_required_powershell
+        - task: preflight
         - task: download
         - task: verify_download
         # Runs when this task exits, success or failure. Restarts IIS if a later step failed after stopping it.
@@ -206,6 +207,93 @@ install:
           if ($failed.Count -gt 0) {
             Write-Host -ForegroundColor Yellow "Warning: the installer could not enable TLS 1.2 for .NET Framework. .NET Framework applications on this server will be unable to connect to New Relic until it is enabled."
             Write-ManualFix -Paths $failed
+          }
+          exit 0
+          '
+
+    # Checks the host before IIS is stopped, so that a problem that would fail the install later does not take
+    # the sites down. Fails without stopping IIS:
+    #   146 if W3SVC or WAS is disabled or missing (IIS could not be started again after the install)
+    #   147 if the system, Program Files, ProgramData or TEMP volume has less than 200 MB free
+    #   148 if .NET Framework 4.5 or later is missing (the agent MSI refuses to install without it)
+    # Only warns about a pending Windows restart, .NET Framework older than 4.6.2, or a host with neither
+    # ASP.NET 4.x for IIS nor the ASP.NET Core Module.
+    preflight:
+      cmds:
+        - |
+          powershell -command '
+          function Exit-Preflight {
+            param ([int]$Code, [string]$Message)
+            # The CLI shows the last line written before a non-zero exit as the reason the install failed
+            [Console]::Error.WriteLine("$Message IIS was not stopped.")
+            exit $Code
+          }
+
+          $services = @(
+            @{ Name = "WAS"; Display = "Windows Process Activation Service" },
+            @{ Name = "W3SVC"; Display = "World Wide Web Publishing Service" }
+          )
+          foreach ($svc in $services) {
+            $startType = (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\$($svc.Name)" -Name Start -ErrorAction SilentlyContinue).Start
+            if ($null -eq $startType) {
+              Exit-Preflight 146 "The $($svc.Display) ($($svc.Name)) is not installed, so the installer could not restart IIS. Install the IIS Web Server role, then re-run the installer."
+            }
+            # 4 is Disabled. iisreset /start exits 0 without starting a disabled service, so the sites would stay down.
+            if ($startType -eq 4) {
+              Exit-Preflight 146 "The $($svc.Display) ($($svc.Name)) is disabled, so the installer could not restart IIS. Set its startup type to Manual or Automatic, then re-run the installer."
+            }
+          }
+
+          $minFreeMB = 200
+          $roots = @()
+          foreach ($path in @("$env:SystemDrive\", $env:ProgramFiles, $env:ProgramData, $env:TEMP)) {
+            if (-not $path) { continue }
+            try { $root = [System.IO.Path]::GetPathRoot([System.IO.Path]::GetFullPath($path)) } catch { continue }
+            if ($root -and ($roots -notcontains $root)) { $roots += $root }
+          }
+          foreach ($root in $roots) {
+            # Skips volumes it cannot read, such as a TEMP folder on a network share or a drive that is not ready.
+            # Check IsReady first: PowerShell turns a property getter exception into $null, which would read as 0 MB free.
+            try { $drive = New-Object System.IO.DriveInfo($root) } catch { continue }
+            if (-not $drive.IsReady) { continue }
+            $freeMB = [math]::Floor($drive.AvailableFreeSpace / 1MB)
+            if ($freeMB -lt $minFreeMB) {
+              Exit-Preflight 147 "Not enough free disk space on $root ($freeMB MB free). The .NET Agent installer needs at least $minFreeMB MB free on the system, Program Files, ProgramData and TEMP drives. Free up space, then re-run the installer."
+            }
+          }
+
+          # Release values: 378389 is .NET Framework 4.5, 394802 is 4.6.2
+          $release = (Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full" -Name Release -ErrorAction SilentlyContinue).Release
+          if (-not $release -or $release -lt 378389) {
+            Exit-Preflight 148 "The .NET Agent installer requires .NET Framework 4.5 or later, and it is not installed. Install .NET Framework 4.8, then re-run the installer."
+          }
+
+          $warnings = @()
+          if ($release -lt 394802) {
+            $warnings += "The .NET Agent requires .NET Framework 4.6.2 or later to monitor .NET Framework applications. Until you install it, only .NET (Core) applications on this host are monitored."
+          }
+
+          $aspNet45 = $false
+          try { $aspNet45 = (Get-WindowsOptionalFeature -Online -FeatureName IIS-ASPNET45 -ErrorAction Stop).State -eq "Enabled" } catch { }
+          # The Hosting Bundle installs ANCM V2 under Program Files and ANCM V1 in inetsrv
+          $aspNetCoreModule = (Test-Path "$env:ProgramFiles\IIS\Asp.Net Core Module\V2\aspnetcorev2.dll") -or (Test-Path "$env:windir\System32\inetsrv\aspnetcore.dll")
+          if (-not $aspNet45 -and -not $aspNetCoreModule) {
+            $warnings += "Neither ASP.NET 4.x for IIS (IIS-ASPNET45) nor the ASP.NET Core Module is installed, so IIS may not be hosting any .NET applications for the agent to monitor."
+          }
+
+          # A pending restart does not stop the agent MSI from installing, so it is a warning, not a failure.
+          $restartSources = @()
+          if (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending") { $restartSources += "Windows servicing" }
+          if (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired") { $restartSources += "Windows Update" }
+          # PendingFileRenameOperations is set on most hosts and is harmless, unless it would replace or delete agent files at the next restart
+          $renames = (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager" -Name PendingFileRenameOperations -ErrorAction SilentlyContinue).PendingFileRenameOperations
+          if ($renames | Where-Object { $_ -like "*\New Relic\*" }) { $restartSources += "a previous New Relic .NET Agent install or uninstall" }
+          if ($restartSources.Count -gt 0) {
+            $warnings += "Windows has a restart pending (from " + ($restartSources -join ", ") + "). If the install fails or the agent does not report data, restart Windows and re-run the installer."
+          }
+
+          foreach ($warning in $warnings) {
+            Write-Host -ForegroundColor Yellow "Warning: $warning"
           }
           exit 0
           '
