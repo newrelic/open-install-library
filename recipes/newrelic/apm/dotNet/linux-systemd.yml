@@ -532,6 +532,9 @@ install:
             then
               sudo mkdir -p "/etc/systemd/system/${sn}.d"
             fi
+            # The drop-in holds the license key, so only root may read it. Create it empty with
+            # mode 600 before writing the key, so it is never world-readable.
+            sudo install -m 600 -o root -g root /dev/null "/etc/systemd/system/${sn}.d/nr_dotnet_agent_env.conf"
             cat << EOF | sudo tee "/etc/systemd/system/${sn}.d/nr_dotnet_agent_env.conf" >/dev/null
           [Service]
           Environment="CORECLR_ENABLE_PROFILING=1"
@@ -681,8 +684,14 @@ install:
           fi
 
     cli_validate:
+      # The keys go through the environment, not the command line, where any local user could see them in ps.
+      env:
+        NEW_RELIC_REGION: "{{.NEW_RELIC_REGION}}"
+        NEW_RELIC_API_KEY: "{{.NEW_RELIC_API_KEY}}"
+        NEW_RELIC_ACCOUNT_ID: "{{.NEW_RELIC_ACCOUNT_ID}}"
+        NEW_RELIC_LICENSE_KEY: "{{.NEW_RELIC_LICENSE_KEY}}"
       cmds:
-        - sudo NEW_RELIC_REGION={{.NEW_RELIC_REGION}} NEW_RELIC_API_KEY={{.NEW_RELIC_API_KEY}} NEW_RELIC_ACCOUNT_ID={{.NEW_RELIC_ACCOUNT_ID}} NEW_RELIC_LICENSE_KEY={{.NEW_RELIC_LICENSE_KEY}} /usr/local/bin/newrelic diagnose validate
+        - sudo --preserve-env=NEW_RELIC_REGION,NEW_RELIC_API_KEY,NEW_RELIC_ACCOUNT_ID,NEW_RELIC_LICENSE_KEY /usr/local/bin/newrelic diagnose validate
 
     ensure_sites_started:
       ignore_error: true
