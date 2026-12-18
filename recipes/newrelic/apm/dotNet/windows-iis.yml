@@ -56,7 +56,8 @@ install:
         - task: verify_continue
         - task: assert_admin_perms
         - task: ensure_strong_crypto
-        - task: assert_required_powershell
+        - task: preflight
+        - task: check_agent_version
         - task: download
         - task: verify_download
         # Runs when this task exits, success or failure. Restarts IIS if a later step failed after stopping it.
@@ -68,6 +69,8 @@ install:
         - task: start
         - task: cli_validate
         - task: ensure_sites_started
+        - task: show_agent_version
+        - task: report_agent_status
 
     # Shows a warning that IIS will restart, then prompts to continue unless NEW_RELIC_ASSUME_YES=true.
     # Exits 130 if the user declines.
@@ -87,9 +90,9 @@ install:
           Write-Host "If you are not hosting your .NET application using IIS please see our other installation options:"
           Write-Host "https://docs.newrelic.com/docs/agents/net-agent/installation/install-net-agent-windows/."
           Write-Host ""
-          # If NEW_RELIC_ASSUME_YES is set to true, will not prompt input URL
+          # Prompts unless NEW_RELIC_ASSUME_YES is exactly true, as the Linux recipe does
           $NEW_RELIC_ASSUME_YES = "{{.NEW_RELIC_ASSUME_YES}}"
-          if ($NEW_RELIC_ASSUME_YES -ieq "false") {
+          if ($NEW_RELIC_ASSUME_YES -cne "true") {
             WHILE ($true) {
               Write-Host "Do you want to install the .NET Agent Y/N (default: Y)? " -NoNewLine
               $NEW_RELIC_CONTINUE = $Host.UI.ReadLine()
@@ -118,7 +121,7 @@ install:
           powershell -command '
           $currentPrincipal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
           if (! $currentPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-            Write-Host -ForegroundColor Red "The installation for the .NET Agent on Windows must be run in Powershell with Administrator permissions. Please restart Powershell in Administrator, and re-run the newrelic-cli command."
+            [Console]::Error.WriteLine("The installation for the .NET Agent on Windows must be run in Powershell with Administrator permissions. Please restart Powershell in Administrator, and re-run the newrelic-cli command.")
             exit 131
           }
           '
@@ -175,7 +178,7 @@ install:
 
           $answer = "y"
           $NEW_RELIC_ASSUME_YES = "{{.NEW_RELIC_ASSUME_YES}}"
-          if ($NEW_RELIC_ASSUME_YES -ieq "false") {
+          if ($NEW_RELIC_ASSUME_YES -cne "true") {
             while ($true) {
               Write-Host "Do you want to enable TLS 1.2 for .NET Framework Y/N (default: Y)? " -NoNewLine
               $answer = $Host.UI.ReadLine()
@@ -207,6 +210,178 @@ install:
             Write-ManualFix -Paths $failed
           }
           exit 0
+          '
+
+    # Checks the host before IIS is stopped, so that a problem that would fail the install later does not take
+    # the sites down. Fails without stopping IIS:
+    #   146 if W3SVC or WAS is disabled or missing (IIS could not be started again after the install)
+    #   147 if the system, Program Files, ProgramData or TEMP volume has less than 200 MB free
+    #   148 if .NET Framework 4.5 or later is missing (the agent MSI refuses to install without it)
+    # Only warns about a pending Windows restart, .NET Framework older than 4.6.2, or a host with neither
+    # ASP.NET 4.x for IIS nor the ASP.NET Core Module.
+    preflight:
+      cmds:
+        - |
+          powershell -command '
+          function Exit-Preflight {
+            param ([int]$Code, [string]$Message)
+            # The CLI shows the last line written before a non-zero exit as the reason the install failed
+            [Console]::Error.WriteLine("$Message IIS was not stopped.")
+            exit $Code
+          }
+
+          $services = @(
+            @{ Name = "WAS"; Display = "Windows Process Activation Service" },
+            @{ Name = "W3SVC"; Display = "World Wide Web Publishing Service" }
+          )
+          foreach ($svc in $services) {
+            $startType = (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\$($svc.Name)" -Name Start -ErrorAction SilentlyContinue).Start
+            if ($null -eq $startType) {
+              Exit-Preflight 146 "The $($svc.Display) ($($svc.Name)) is not installed, so the installer could not restart IIS. Install the IIS Web Server role, then re-run the installer."
+            }
+            # 4 is Disabled. iisreset /start exits 0 without starting a disabled service, so the sites would stay down.
+            if ($startType -eq 4) {
+              Exit-Preflight 146 "The $($svc.Display) ($($svc.Name)) is disabled, so the installer could not restart IIS. Set its startup type to Manual or Automatic, then re-run the installer."
+            }
+          }
+
+          $minFreeMB = 200
+          $roots = @()
+          foreach ($path in @("$env:SystemDrive\", $env:ProgramFiles, $env:ProgramData, $env:TEMP)) {
+            if (-not $path) { continue }
+            try { $root = [System.IO.Path]::GetPathRoot([System.IO.Path]::GetFullPath($path)) } catch { continue }
+            if ($root -and ($roots -notcontains $root)) { $roots += $root }
+          }
+          foreach ($root in $roots) {
+            # Skips volumes it cannot read, such as a TEMP folder on a network share or a drive that is not ready.
+            # Check IsReady first: PowerShell turns a property getter exception into $null, which would read as 0 MB free.
+            try { $drive = New-Object System.IO.DriveInfo($root) } catch { continue }
+            if (-not $drive.IsReady) { continue }
+            $freeMB = [math]::Floor($drive.AvailableFreeSpace / 1MB)
+            if ($freeMB -lt $minFreeMB) {
+              Exit-Preflight 147 "Not enough free disk space on $root ($freeMB MB free). The .NET Agent installer needs at least $minFreeMB MB free on the system, Program Files, ProgramData and TEMP drives. Free up space, then re-run the installer."
+            }
+          }
+
+          # Release values: 378389 is .NET Framework 4.5, 394802 is 4.6.2
+          $release = (Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full" -Name Release -ErrorAction SilentlyContinue).Release
+          if (-not $release -or $release -lt 378389) {
+            Exit-Preflight 148 "The .NET Agent installer requires .NET Framework 4.5 or later, and it is not installed. Install .NET Framework 4.8, then re-run the installer."
+          }
+
+          $warnings = @()
+          if ($release -lt 394802) {
+            $warnings += "The .NET Agent requires .NET Framework 4.6.2 or later to monitor .NET Framework applications. Until you install it, only .NET (Core) applications on this host are monitored."
+          }
+
+          $aspNet45 = $false
+          try { $aspNet45 = (Get-WindowsOptionalFeature -Online -FeatureName IIS-ASPNET45 -ErrorAction Stop).State -eq "Enabled" } catch { }
+          # The Hosting Bundle installs ANCM V2 under Program Files and ANCM V1 in inetsrv
+          $aspNetCoreModule = (Test-Path "$env:ProgramFiles\IIS\Asp.Net Core Module\V2\aspnetcorev2.dll") -or (Test-Path "$env:windir\System32\inetsrv\aspnetcore.dll")
+          if (-not $aspNet45 -and -not $aspNetCoreModule) {
+            $warnings += "Neither ASP.NET 4.x for IIS (IIS-ASPNET45) nor the ASP.NET Core Module is installed, so IIS may not be hosting any .NET applications for the agent to monitor."
+          }
+
+          # A pending restart does not stop the agent MSI from installing, so it is a warning, not a failure.
+          $restartSources = @()
+          if (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending") { $restartSources += "Windows servicing" }
+          if (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired") { $restartSources += "Windows Update" }
+          # PendingFileRenameOperations is set on most hosts and is harmless, unless it would replace or delete agent files at the next restart
+          $renames = (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager" -Name PendingFileRenameOperations -ErrorAction SilentlyContinue).PendingFileRenameOperations
+          if ($renames | Where-Object { $_ -like "*\New Relic\*" }) { $restartSources += "a previous New Relic .NET Agent install or uninstall" }
+          if ($restartSources.Count -gt 0) {
+            $warnings += "Windows has a restart pending (from " + ($restartSources -join ", ") + "). If the install fails or the agent does not report data, restart Windows and re-run the installer."
+          }
+
+          foreach ($warning in $warnings) {
+            Write-Host -ForegroundColor Yellow "Warning: $warning"
+          }
+          exit 0
+          '
+
+    # Shows the agent version this run installs (the latest release), before IIS is stopped. If an older
+    # version is installed, asks before upgrading it, or only shows both versions when NEW_RELIC_ASSUME_YES=true.
+    # Exits 130 if the user declines the upgrade. If the same version (or a newer one) is installed, it writes
+    # that version to guided_install_keep_agent in the agent's ProgramData folder, and download, verify_download,
+    # remove_any_previous and install leave the agent as it is. Every run deletes the marker first, so one left by a failed run has no effect.
+    check_agent_version:
+      cmds:
+        - |
+          powershell -command '
+          $skipFile = "$env:ProgramData\New Relic\.NET Agent\guided_install_keep_agent"
+          Remove-Item -Path $skipFile -Recurse -Force -ErrorAction SilentlyContinue
+
+          # Asks before upgrading the installed agent to $To, unless NEW_RELIC_ASSUME_YES=true. Exits 130 on n.
+          function Confirm-Upgrade([string]$To) {
+            $NEW_RELIC_ASSUME_YES = "{{.NEW_RELIC_ASSUME_YES}}"
+            if ($NEW_RELIC_ASSUME_YES -cne "true") {
+              while ($true) {
+                Write-Host "Do you want to upgrade the .NET Agent from $installed to $To Y/N (default: Y)? " -NoNewLine
+                $answer = $Host.UI.ReadLine()
+                if ([string]::IsNullOrWhiteSpace($answer)) { $answer = "y" }
+                if ($answer -ieq "n") {
+                  [Console]::Error.WriteLine("The .NET Agent $installed was not upgraded. Exiting the installation.")
+                  exit 130 # declined by the user
+                }
+                if ($answer -ieq "y") { break }
+                Write-Host "Please type y or n only."
+              }
+            }
+          }
+
+          $installed = Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*", "HKLM:\SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*" -ErrorAction SilentlyContinue `
+          | Where-Object { $_.DisplayName -match "New Relic .NET Agent" -and $_.DisplayVersion -as [version] } `
+          | ForEach-Object { [version]$_.DisplayVersion } | Sort-Object | Select-Object -Last 1
+
+          # The download task installs the latest release, so read its version from the file names there
+          $target = $null
+          try {
+            [Net.ServicePointManager]::SecurityProtocol = "tls";
+            [Net.ServicePointManager]::SecurityProtocol = "tls12, tls";
+            [Net.ServicePointManager]::SecurityProtocol = "tls13, tls12, tls"
+          }
+          catch {}
+          try {
+            $WebClient = New-Object System.Net.WebClient
+            if ($env:HTTPS_PROXY) {
+              $WebClient.Proxy = New-Object System.Net.WebProxy($env:HTTPS_PROXY, $true)
+            }
+            $listing = $WebClient.DownloadString("{{.NEW_RELIC_DOWNLOAD_URL}}dot_net_agent/latest_release/")
+            $target = [regex]::Matches($listing, "NewRelicDotNetAgent_(\d+\.\d+\.\d+)_x64\.msi") `
+            | ForEach-Object { [version]$_.Groups[1].Value } | Sort-Object | Select-Object -Last 1
+          }
+          catch {}
+
+          # Compare and show major.minor.patch (the installed DisplayVersion has a fourth part)
+          if ($installed) {
+            $installed = [version]("{0}.{1}.{2}" -f $installed.Major, $installed.Minor, [Math]::Max($installed.Build, 0))
+          }
+
+          if (-not $target) {
+            Write-Host "Could not determine which version of the New Relic .NET Agent will be installed."
+            if ($installed) {
+              Write-Host "The New Relic .NET Agent $installed is installed. It will be upgraded to the latest version."
+              Confirm-Upgrade "the latest version"
+            }
+            exit 0
+          }
+          if (-not $installed) {
+            Write-Host "The New Relic .NET Agent $target will be installed."
+            exit 0
+          }
+          if ($installed -eq $target) {
+            Write-Host "The New Relic .NET Agent $installed is already installed, so it will not be installed again."
+            Set-Content -Path $skipFile -Value "$installed"
+            exit 0
+          }
+          if ($installed -gt $target) {
+            Write-Host "The New Relic .NET Agent $installed is installed, which is newer than $target, so it will not be changed."
+            Set-Content -Path $skipFile -Value "$installed"
+            exit 0
+          }
+
+          Write-Host "The New Relic .NET Agent $installed is installed. It will be upgraded to $target."
+          Confirm-Upgrade "$target"
           '
 
     # Stops IIS via iisreset, retrying up to 30 times with a 2 second delay between attempts.
@@ -242,19 +417,34 @@ install:
           }
 
           if (-not $stopped) {
-            Write-Host -ForegroundColor Red "Failed to stop IIS after multiple attempts. Please ensure the World Wide Web Publishing Service (W3SVC) is running and that you have permission to stop it, then re-run the installer."
+            [Console]::Error.WriteLine("Failed to stop IIS after multiple attempts. Please ensure the World Wide Web Publishing Service (W3SVC) is running and that you have permission to stop it, then re-run the installer.")
             exit 134 # failed to stop IIS
           }
           '
 
     # Finds any existing New Relic .NET Agent MSI install (32 and 64 bit registry Uninstall keys)
-    # and uninstalls it silently via msiexec.
-    # ignore_error: true, so this task never fails the install.
+    # and uninstalls it silently via msiexec (no restart). 0, 1605 (not installed), 1641 and 3010 (restart required)
+    # are accepted. Exits 145 if another installation is still in progress (1618) after retries, and 144 on any
+    # other uninstall failure, so the install does not run over a half-removed agent.
     remove_any_previous:
-      ignore_error: true
       cmds:
         - |
           powershell -command '
+          if (Test-Path -PathType Leaf "$env:ProgramData\New Relic\.NET Agent\guided_install_keep_agent") { exit 0 } # check_agent_version found this or a newer version installed
+          # Runs msiexec silently without letting it restart the server. Retries while another
+          # installation is in progress (1618), waiting up to about 4 minutes per call.
+          function Invoke-Msiexec([string[]]$msiArgs) {
+            $maxTries = 10
+            for ($try = 1; ; $try++) {
+              $code = (Start-Process -FilePath msiexec.exe -ArgumentList (@("/qn","/norestart") + $msiArgs) -PassThru -Wait -NoNewWindow -RedirectStandardOutput ".\NUL" -ErrorAction Stop).ExitCode
+              if ($null -eq $code) { throw "msiexec.exe did not report an exit code" }
+              if ($code -ne 1618 -or $try -ge $maxTries) { return $code }
+              $delay = [Math]::Min(10 * $try, 30)
+              Write-Host "Another installation is in progress (msiexec 1618). Retrying in $delay seconds (attempt $try of $maxTries)..."
+              Start-Sleep -Seconds $delay
+            }
+          }
+
           function Find-UninstallGuids {
             param (
               [Parameter(Mandatory)]
@@ -274,7 +464,8 @@ install:
               try {
                 $keyData = Get-Item -Path HKLM:\$key -ErrorAction SilentlyContinue
                 $name = $keyData.GetValue("DisplayName")
-                if ($name -and $name -match $Match) {
+                # MSI products are registered under their product code; other entries cannot be removed with msiexec.
+                if ($name -and $name -match $Match -and (Split-Path $key -Leaf) -match "^\{[0-9A-Fa-f-]{36}\}$") {
                   $keyId = Split-Path $key -Leaf
                   $uninstallIds.Add($keyId) | Out-Null
                 }
@@ -292,28 +483,28 @@ install:
           $uninstallIds = Find-UninstallGuids -Match "New Relic .NET Agent"
           foreach ($uninstallId in $uninstallIds) {
             try {
-              Start-Process -FilePath msiexec.exe -ArgumentList "/qn","/x $uninstallId" -Wait -NoNewWindow
+              $uninstallCode = Invoke-Msiexec @("/x", $uninstallId)
             }
             catch {
-              Write-Host -ForegroundColor Yellow "Warning: failed to launch msiexec.exe to remove previous New Relic .NET Agent install ($uninstallId): $($_.Exception.Message)"
+              [Console]::Error.WriteLine("Failed to remove the previous New Relic .NET Agent install ($uninstallId): msiexec.exe could not be launched ($($_.Exception.Message)).")
+              exit 144 # failed to uninstall the previous agent
             }
-          }
-          '
 
-    # Exits 131 if powershell.exe is not available on the system.
-    assert_required_powershell:
-      cmds:
-        - |
-          powershell -command '
-          $powershellEnabled = ""
-          try {
-            $powershellEnabled = Get-Command -All powershell.exe | select Name
+            # https://learn.microsoft.com/windows/win32/msi/error-codes
+            if (@(0,1605) -Contains $uninstallCode) { continue }
+            if (@(1641,3010) -Contains $uninstallCode) {
+              Write-Host -ForegroundColor Yellow "Warning: The previous New Relic .NET Agent was removed, but Windows reports that a restart is required to finish removing it (msiexec $uninstallCode). Restart the server when convenient."
+              continue
+            }
+            if ($uninstallCode -eq 1618) {
+              [Console]::Error.WriteLine("Failed to remove the previous New Relic .NET Agent install: another installation is still in progress (msiexec 1618). Wait for it to finish, then run the installation again.")
+              exit 145 # another installation in progress
+            }
+            $reason = (New-Object ComponentModel.Win32Exception([int]$uninstallCode)).Message
+            [Console]::Error.WriteLine("Failed to remove the previous New Relic .NET Agent install ($uninstallId): msiexec exited with code $uninstallCode ($reason). Uninstall it from Apps or Programs and Features, then run the installation again.")
+            exit 144 # failed to uninstall the previous agent
           }
-          catch { }
-          if ($powershellEnabled.Name -ne "powershell.exe") {
-            Write-Host -ForegroundColor Red "Powershell is required. Please start Powershell in Administrator, and re-run the newrelic-cli command."
-            exit 131;
-          }
+          exit 0
           '
 
     # Enables TLS 1.2/1.3 for the download, then downloads the latest agent MSI (using HTTPS_PROXY if set)
@@ -324,6 +515,7 @@ install:
       cmds:
         - |
           powershell -command '
+          if (Test-Path -PathType Leaf "$env:ProgramData\New Relic\.NET Agent\guided_install_keep_agent") { exit 0 } # check_agent_version found this or a newer version installed
           try {
             [Net.ServicePointManager]::SecurityProtocol = "tls";
             [Net.ServicePointManager]::SecurityProtocol = "tls12, tls";
@@ -345,7 +537,7 @@ install:
             $listing = $WebClient.DownloadString("{{.NEW_RELIC_DOWNLOAD_URL}}dot_net_agent/latest_release/")
             $versions = [regex]::Matches($listing, "NewRelicDotNetAgent_(\d+\.\d+\.\d+)_x64\.msi") | ForEach-Object { [version]$_.Groups[1].Value } | Sort-Object -Unique
             if (-not $versions) {
-              Write-Host -ForegroundColor Red "Could not determine the latest .NET agent version, so the download cannot be verified."
+              [Console]::Error.WriteLine("Could not determine the latest .NET agent version, so the download cannot be verified.")
               exit 28 # cannot verify the download
             }
             $version = ($versions | Select-Object -Last 1).ToString()
@@ -356,7 +548,7 @@ install:
             $releaseData = $WebClient.DownloadString("{{.DOTNET_RELEASE_DATA_URL}}") | ConvertFrom-Json
             $expected = $releaseData.versions.$version.files.$fileName
             if (-not $expected -or $expected -notmatch "^[0-9a-fA-F]{64}$") {
-              Write-Host -ForegroundColor Red "Cannot verify .NET agent ${version}: the release data does not record a SHA-256 for ${fileName}, so it was not installed."
+              [Console]::Error.WriteLine("Cannot verify .NET agent ${version}: the release data does not record a SHA-256 for ${fileName}, so it was not installed.")
               exit 28 # cannot verify the download
             }
 
@@ -364,7 +556,7 @@ install:
           }
           catch {
             $baseException = $_.Exception.GetBaseException()
-            Write-Host -ForegroundColor Red "Failed to download New Relic .NET Agent ($($baseException.Message))"
+            [Console]::Error.WriteLine("Failed to download New Relic .NET Agent ($($baseException.Message))")
             $errorCode = 24 # unknown download error
 
             switch ($baseException) {
@@ -381,7 +573,7 @@ install:
             Remove-Item -Path $msi -Force -ErrorAction SilentlyContinue
             Write-Host -ForegroundColor Red "Recorded SHA-256:   $expected"
             Write-Host -ForegroundColor Red "Downloaded SHA-256: $actual"
-            Write-Host -ForegroundColor Red "The downloaded .NET agent $version installer does not match the SHA-256 recorded in the release data, so it was not installed."
+            [Console]::Error.WriteLine("The downloaded .NET agent $version installer does not match the SHA-256 recorded in the release data, so it was not installed.")
             exit 29 # downloaded file does not match the recorded hash
           }
           Write-Host "Verified the SHA-256 of $fileName"
@@ -395,6 +587,7 @@ install:
       cmds:
         - |
           powershell -command '
+          if (Test-Path -PathType Leaf "$env:ProgramData\New Relic\.NET Agent\guided_install_keep_agent") { exit 0 } # check_agent_version found this or a newer version installed, so nothing was downloaded
           $msi = "$env:TEMP\NewRelicDotNetAgent_x64.msi"
           $signature = Get-AuthenticodeSignature -FilePath $msi
           $signer = ""
@@ -404,35 +597,59 @@ install:
 
           if ($signature.Status -ne "Valid" -or $signer -ne "New Relic, Inc.") {
             Remove-Item -Path $msi -Force -ErrorAction SilentlyContinue
-            Write-Host -ForegroundColor Red "The downloaded New Relic .NET Agent installer failed signature verification (status: $($signature.Status), signer: $signer), so it was not installed."
+            [Console]::Error.WriteLine("The downloaded New Relic .NET Agent installer failed signature verification (status: $($signature.Status), signer: $signer), so it was not installed.")
             exit 137 # downloaded installer is not validly signed by New Relic
           }
           '
-        - echo "Verified the signature of the New Relic .NET Agent installer"
+        - powershell -command 'if (-not (Test-Path -PathType Leaf "$env:ProgramData\New Relic\.NET Agent\guided_install_keep_agent")) { Write-Host "Verified the signature of the New Relic .NET Agent installer" }'
 
-    # Runs the downloaded MSI silently with the license key.
-    # Treats exit codes 0, 1641, and 3010 as success; any other msiexec exit code is raised as this task's exit code.
-    # Exits 139 if msiexec.exe cannot be launched.
+    # Runs the downloaded MSI silently with the license key, without letting it restart the server.
+    # 0 is success; 1641 and 3010 (restart required) succeed with a warning.
+    # Exits 145 if another installation is still in progress (1618) after retries, 143 on any other msiexec
+    # failure (the msiexec code is in the message), and 139 if msiexec.exe cannot be launched.
     install:
       cmds:
         - |
           powershell -command '
+          if (Test-Path -PathType Leaf "$env:ProgramData\New Relic\.NET Agent\guided_install_keep_agent") { Write-Host "Kept the installed New Relic .NET Agent $(Get-Content "$env:ProgramData\New Relic\.NET Agent\guided_install_keep_agent")"; exit 0 }
+          # Runs msiexec silently without letting it restart the server. Retries while another
+          # installation is in progress (1618), waiting up to about 4 minutes per call.
+          function Invoke-Msiexec([string[]]$msiArgs) {
+            $maxTries = 10
+            for ($try = 1; ; $try++) {
+              $code = (Start-Process -FilePath msiexec.exe -ArgumentList (@("/qn","/norestart") + $msiArgs) -PassThru -Wait -NoNewWindow -RedirectStandardOutput ".\NUL" -ErrorAction Stop).ExitCode
+              if ($null -eq $code) { throw "msiexec.exe did not report an exit code" }
+              if ($code -ne 1618 -or $try -ge $maxTries) { return $code }
+              $delay = [Math]::Min(10 * $try, 30)
+              Write-Host "Another installation is in progress (msiexec 1618). Retrying in $delay seconds (attempt $try of $maxTries)..."
+              Start-Sleep -Seconds $delay
+            }
+          }
+
           try {
-            $installCode = (Start-Process -FilePath msiexec.exe -ArgumentList "/qn","/i","$env:TEMP\NewRelicDotNetAgent_x64.msi","NR_LICENSE_KEY={{.NEW_RELIC_LICENSE_KEY}}" -PassThru -Wait -NoNewWindow -RedirectStandardOutput ".\NUL").ExitCode
+            $installCode = Invoke-Msiexec @("/i","`"$env:TEMP\NewRelicDotNetAgent_x64.msi`"","NR_LICENSE_KEY={{.NEW_RELIC_LICENSE_KEY}}")
           }
           catch {
-            Write-Host -ForegroundColor Red "Failed to launch msiexec.exe to install the New Relic .NET Agent: $($_.Exception.Message)"
             Write-Host -ForegroundColor Red "This can happen if antivirus/endpoint protection software is blocking msiexec.exe, or if the current user lacks permission to execute it."
+            [Console]::Error.WriteLine("Failed to launch msiexec.exe to install the New Relic .NET Agent: $($_.Exception.Message)")
             exit 139 # failed to start installer process
           }
 
-          # https://docs.microsoft.com/en-us/windows/win32/msi/error-codes
-          if (@(0,1641,3010) -NotContains $installCode) {
-            Write-Host -ForegroundColor Red "Failed to install New Relic .NET Agent ($installCode)"
-            exit $installCode # install code error
+          # https://learn.microsoft.com/windows/win32/msi/error-codes
+          if (@(1641,3010) -Contains $installCode) {
+            Write-Host -ForegroundColor Yellow "Warning: The New Relic .NET Agent was installed, but a restart is required to finish the installation (msiexec $installCode). Restart the server when convenient."
+          }
+          elseif ($installCode -eq 1618) {
+            [Console]::Error.WriteLine("Failed to install the New Relic .NET Agent: another installation is still in progress (msiexec 1618). Wait for it to finish, then run the installation again.")
+            exit 145 # another installation in progress
+          }
+          elseif ($installCode -ne 0) {
+            $reason = (New-Object ComponentModel.Win32Exception([int]$installCode)).Message
+            [Console]::Error.WriteLine("Failed to install the New Relic .NET Agent: msiexec exited with code $installCode ($reason)")
+            exit 143 # msiexec install failed
           }
           '
-        - echo "New Relic .NET Agent installed"
+        - powershell -command 'if (-not (Test-Path -PathType Leaf "$env:ProgramData\New Relic\.NET Agent\guided_install_keep_agent")) { Write-Host "New Relic .NET Agent installed" }'
 
     # Edits newrelic.config: removes the MSI's default app name, points at the staging collector
     # if NEW_RELIC_REGION is STAGING, adds proxy settings from HTTPS_PROXY, enables application logging
@@ -450,6 +667,10 @@ install:
           $xdoc.PreserveWhitespace = $true
           $xdoc.Load($file)
           $originalXml = $xdoc.OuterXml
+          # The MSI sets the license key only when it runs, and install is skipped when this version is installed
+          if ("{{.NEW_RELIC_LICENSE_KEY}}" -and $xdoc.configuration.service.GetAttribute("licenseKey") -cne "{{.NEW_RELIC_LICENSE_KEY}}") {
+            $xdoc.configuration.service.SetAttribute("licenseKey", "{{.NEW_RELIC_LICENSE_KEY}}")
+          }
           $ns = New-Object System.Xml.XmlNamespaceManager($xdoc.NameTable)
           $ns.AddNamespace("nr", "urn:newrelic-config")
 
@@ -551,13 +772,13 @@ install:
                 $extraNode.ParentNode.RemoveChild($extraNode) | Out-Null
               }
             }
-            if ($labelsNode.InnerText -ne $mergedLabels) {
+            if ($labelsNode.InnerText -cne $mergedLabels) {
               $labelsNode.InnerText = $mergedLabels
             }
           }
 
           # Write the file only if something changed, so a rerun with nothing to do leaves it untouched
-          if ($xdoc.OuterXml -ne $originalXml) {
+          if ($xdoc.OuterXml -cne $originalXml) {
             $backupPath = "$configPath.$(Get-Date -Format yyyyMMddHHmmss).bak"
             Copy-Item -LiteralPath $configPath -Destination $backupPath -ErrorAction Stop
             Write-Host "Saved a backup of newrelic.config to $backupPath"
@@ -565,8 +786,8 @@ install:
           }
           }
           catch {
-            Write-Host -ForegroundColor Red "Failed to configure the New Relic .NET Agent: $($_.Exception.Message)"
-            Write-Host -ForegroundColor Red "This can happen if newrelic.config was not found at the expected location (install may not have completed successfully), or if it could not be read/written due to permissions."
+            # One line, because the CLI shows only the last stderr line as the reason the install failed
+            [Console]::Error.WriteLine("Failed to configure the New Relic .NET Agent: $($_.Exception.Message) This can happen if newrelic.config was not found at the expected location (install may not have completed successfully), or if it could not be read/written due to permissions.")
             exit 136 # failed to configure agent
           }
           '
@@ -607,7 +828,7 @@ install:
           }
 
           if (-not $started) {
-            Write-Host -ForegroundColor Red "Failed to start IIS after multiple attempts. The New Relic .NET Agent was installed, but IIS may not be running. Please start IIS manually (iisreset /start) and verify your sites are running."
+            [Console]::Error.WriteLine("Failed to start IIS after multiple attempts. The New Relic .NET Agent was installed, but IIS may not be running. Please start IIS manually (iisreset /start) and verify your sites are running.")
             exit 135 # failed to start IIS
           }
           '
@@ -657,8 +878,8 @@ install:
             $validateCode = (Start-Process -FilePath "C:\Program Files\New Relic\New Relic CLI\newrelic.exe" -ArgumentList "diagnose","validate" -PassThru -Wait -NoNewWindow -RedirectStandardOutput ".\NUL").ExitCode
           }
           catch {
-            Write-Host -ForegroundColor Red "Failed to launch newrelic.exe to validate the installation: $($_.Exception.Message)"
-            Write-Host -ForegroundColor Red "This can happen if antivirus/endpoint protection software is blocking newrelic.exe, or if the current user lacks permission to execute it."
+            # One line, because the CLI shows only the last stderr line as the reason the install failed
+            [Console]::Error.WriteLine("Failed to launch newrelic.exe to validate the installation: $($_.Exception.Message) This can happen if antivirus/endpoint protection software is blocking newrelic.exe, or if the current user lacks permission to execute it.")
             exit 133 # failed to start CLI validation process
           }
 
@@ -678,4 +899,131 @@ install:
             Get-WebURL "IIS:\Sites\*" | Out-Null
           }
           catch {}
+          '
+
+    # Informational only: reports, for each started IIS site, whether the .NET agent in its worker process (or, for
+    # out-of-process ASP.NET Core, the child process of the worker) connected to New Relic, and where the agent and
+    # profiler logs are if it did not. An agent that does not connect (for example, because the license key is not
+    # valid) does not fail the install. Waits up to 90 seconds in total.
+    report_agent_status:
+      ignore_error: true
+      cmds:
+        - |
+          powershell -command '
+          Import-Module WebAdministration -ErrorAction SilentlyContinue
+          $logDir = [Environment]::GetEnvironmentVariable("NEW_RELIC_LOG_DIRECTORY", "Machine")
+          if (-not $logDir) { $logDir = [Environment]::GetEnvironmentVariable("NEWRELIC_LOG_DIRECTORY", "Machine") }
+          # The profiler does not read newrelic.config, only the environment
+          $profilerDir = [Environment]::GetEnvironmentVariable("NEW_RELIC_PROFILER_LOG_DIRECTORY", "Machine")
+          if (-not $profilerDir) { $profilerDir = [Environment]::GetEnvironmentVariable("NEWRELIC_PROFILER_LOG_DIRECTORY", "Machine") }
+          if (-not $profilerDir) { $profilerDir = $logDir }
+          if (-not $profilerDir) { $profilerDir = Join-Path $env:ProgramData "New Relic\.NET Agent\Logs" }
+          if (-not $logDir) {
+            try {
+              [xml]$config = Get-Content (Join-Path $env:ProgramData "New Relic\.NET Agent\newrelic.config") -ErrorAction Stop
+              $logDir = $config.configuration.log.directory
+            }
+            catch {}
+          }
+          if (-not $logDir) { $logDir = Join-Path $env:ProgramData "New Relic\.NET Agent\Logs" }
+
+          # The agent log text that process $procId wrote since it started, from the given files. Entries look like
+          # "2026-12-16 10:00:00,123 NewRelic   INFO: [pid: 1234, tid: 7] Agent fully connected." and the timestamp
+          # starts 41 characters before "[pid:". Processes can share a log file and their entries can end up on one
+          # line, so only keep the text from this process "[pid:" up to the start of the next entry.
+          function Get-ProcessLogText($files, $procId, $started) {
+            $tag = "[pid: $procId, "
+            foreach ($m in @(Select-String -Path $files -SimpleMatch -Pattern $tag -ErrorAction SilentlyContinue)) {
+              $line = $m.Line
+              $i = $line.IndexOf($tag)
+              if ($i -lt 41 -or [string]::CompareOrdinal($line.Substring($i - 41, 19), $started) -lt 0) { continue }
+              $rest = $line.Substring($i)
+              $j = $rest.IndexOf(" NewRelic ", 1)
+              if ($j -gt 23) { $rest = $rest.Substring(0, $j - 23) }
+              [pscustomobject]@{ Path = $m.Path; Text = $rest }
+            }
+          }
+
+          # The status lines for $site. Sets $script:pending while its agent has not connected yet.
+          function Get-SiteStatus($site) {
+            $workers = @(Get-ChildItem "IIS:\AppPools\$($site.applicationPool)\WorkerProcesses" -ErrorAction SilentlyContinue | ForEach-Object { $_.processId })
+            if ($workers.Count -eq 0) {
+              $script:pending = $true
+              return @("  $($site.Name): not connected, no worker process is running (it starts on the first request)")
+            }
+            # Out-of-process ASP.NET Core apps run in a child process of the worker process
+            $procIds = @($workers) + @($workers | ForEach-Object { Get-CimInstance Win32_Process -Filter "ParentProcessId=$_" -ErrorAction SilentlyContinue | ForEach-Object { $_.ProcessId } })
+            $all = @(Get-ChildItem -Path $logDir -Filter "newrelic_agent_*.log" -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike "*_audit.log" })
+            # .NET Framework sites in a shared app pool each have their own log, named after the IIS application path
+            $own = @($all | Where-Object { $_.Name -like "newrelic_agent__LM_W3SVC_$($site.id)_ROOT*" })
+            $connected = $false
+            $failed = $false
+            $agentLogs = @()
+            $profilerLogs = @()
+            foreach ($procId in $procIds) {
+              $start = (Get-Process -Id $procId -ErrorAction SilentlyContinue).StartTime
+              if (-not $start) { continue }
+              $started = $start.ToUniversalTime().ToString("yyyy-MM-dd HH:mm:ss")
+              # The LastWriteTime that Get-ChildItem returns can be stale for a file that a process holds open, so ask the file system
+              $recentOwn = @($own | Where-Object { [IO.File]::GetLastWriteTime($_.FullName) -ge $start.AddSeconds(-1) })
+              $recentAll = @($all | Where-Object { [IO.File]::GetLastWriteTime($_.FullName) -ge $start.AddSeconds(-1) })
+              $entries = @()
+              if ($recentOwn.Count -gt 0) { $entries = @(Get-ProcessLogText $recentOwn.FullName $procId $started) }
+              if ($entries.Count -eq 0 -and $recentAll.Count -gt 0) { $entries = @(Get-ProcessLogText $recentAll.FullName $procId $started) }
+              if ($entries | Where-Object { $_.Text.Contains("Agent fully connected.") }) { $connected = $true }
+              if ($entries | Where-Object { $_.Text.Contains("Unable to connect to the New Relic service") }) { $failed = $true }
+              $agentLogs += @($entries | ForEach-Object { $_.Path })
+              $profilerLog = Join-Path $profilerDir "NewRelic.Profiler.$procId.log"
+              if (Test-Path $profilerLog) { $profilerLogs += $profilerLog }
+            }
+            if ($connected) { return @("  $($site.Name): connected") }
+            $script:pending = $true
+            $agentLogs = @($agentLogs | Select-Object -Unique)
+            if ($agentLogs.Count -eq 0) {
+              $lines = @("  $($site.Name): not connected, the agent has not started in this process yet (it starts on the first instrumented request)", "    Agent log: none written by the worker process in $logDir")
+            }
+            elseif ($failed) { $lines = @("  $($site.Name): not connected, the agent reported a connection error") + @($agentLogs | ForEach-Object { "    Agent log: $_" }) }
+            else { $lines = @("  $($site.Name): not connected yet") + @($agentLogs | ForEach-Object { "    Agent log: $_" }) }
+            if ($profilerLogs.Count -gt 0) { $lines += @($profilerLogs | ForEach-Object { "    Profiler log: $_" }) }
+            else { $lines += "    Profiler log: not found in $profilerDir (NewRelic.Profiler.<pid>.log), the profiler may not have loaded" }
+            return $lines
+          }
+
+          $sites = @(Get-ChildItem IIS:\Sites -ErrorAction SilentlyContinue | Where-Object { $_.State -eq "Started" -and ($_.bindings.Collection | Where-Object { $_.protocol -like "http*" }) })
+          Write-Host "Waiting up to 90 seconds for the .NET agent to connect"
+          $deadline = (Get-Date).AddSeconds(90)
+          # Each pass gets the status of every site. After the deadline, stop, keeping the last complete pass.
+          $report = $null
+          while ($true) {
+            $script:pending = $false
+            $pass = @()
+            $timedOut = $false
+            foreach ($site in $sites) {
+              if ($report -and (Get-Date) -ge $deadline) { $timedOut = $true; break }
+              $pass += Get-SiteStatus $site
+            }
+            if ($timedOut) { break }
+            $report = $pass
+            if (-not $script:pending -or (Get-Date) -ge $deadline) { break }
+            Start-Sleep -Seconds 5
+          }
+
+          Write-Host ".NET agent status:"
+          $report | ForEach-Object { Write-Host $_ }
+          '
+
+    # Shows the version of the agent that is installed when the installation ends.
+    # ignore_error: true, so this task never fails the install.
+    show_agent_version:
+      ignore_error: true
+      cmds:
+        - |
+          powershell -command '
+          Remove-Item -Path "$env:ProgramData\New Relic\.NET Agent\guided_install_keep_agent" -Recurse -Force -ErrorAction SilentlyContinue
+          $installed = Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*", "HKLM:\SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*" -ErrorAction SilentlyContinue `
+          | Where-Object { $_.DisplayName -match "New Relic .NET Agent" -and $_.DisplayVersion -as [version] } `
+          | ForEach-Object { [version]$_.DisplayVersion } | Sort-Object | Select-Object -Last 1
+          if ($installed) {
+            Write-Host ("The New Relic .NET Agent {0}.{1}.{2} is installed." -f $installed.Major, $installed.Minor, [Math]::Max($installed.Build, 0))
+          }
           '
