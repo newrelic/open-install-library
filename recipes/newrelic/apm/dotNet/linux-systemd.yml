@@ -107,6 +107,7 @@ install:
         - task: verify_continue
         - task: assert_pre_req
         - task: find_dotnet_services
+        - task: skip_other_profilers
         - task: setup_repo
         # Runs when this task exits, success or failure. Restarts the services if a later step failed after stopping them.
         - defer: { task: restore_services_on_failure }
@@ -117,6 +118,7 @@ install:
         - task: start
         - task: cli_validate
         - task: ensure_sites_started
+        - task: report_agent_status
 
     verify_continue:
       cmds:
@@ -192,6 +194,56 @@ install:
         - *dotnet_discovery
         - echo "Done finding .NET services"
 
+    # The .NET runtime loads only one profiler, and the New Relic drop-in sets CORECLR_PROFILER.
+    # So a service that another product's profiler instruments is skipped (and not restarted),
+    # instead of silently replacing that profiler. This reads the environment of the running
+    # process, which covers everything that can set it: the unit and its drop-ins, EnvironmentFile=,
+    # the service manager's environment, and a wrapper script that exports it before exec dotnet.
+    # On a rerun the process already has New Relic's profiler, so it isn't skipped.
+    # The task runs before stop, while the services still run.
+    skip_other_profilers:
+      cmds:
+        - |
+          NR_PROFILER="{36032161-FFC0-4B61-B559-F6C5D41BAE5A}"
+          services=""
+          for sn in $(cat "{{.DOTNET_WORK_DIR}}/dotnet_services.txt"); do
+            # Keep only the variables later tasks need (configure checks NEW_RELIC_APP_NAME), since
+            # the process environment can hold other secrets.
+            snapshot="{{.DOTNET_WORK_DIR}}/environ.${sn}"
+            # systemctl show prints Name=value. Its option to print only the value needs systemd 230,
+            # and Amazon Linux 2 has 219, so sed removes the Name= prefix here and in configure.
+            pid=$(systemctl show -p MainPID "$sn" 2>/dev/null | sed 's/^MainPID=//' || true)
+            if [[ -n "$pid" && "$pid" != "0" ]] && sudo test -r "/proc/${pid}/environ"
+            then
+              sudo cat "/proc/${pid}/environ" | tr '\0' '\n' \
+                | grep -E '^(CORECLR_ENABLE_PROFILING|CORECLR_PROFILER|NEW_RELIC_APP_NAME)=' > "$snapshot" || true
+            else
+              # The process is gone: fall back to the unit's Environment= settings. systemctl quotes a
+              # value that has spaces, so a name is cut at the first space (only its presence matters).
+              systemctl show -p Environment "$sn" 2>/dev/null | sed 's/^Environment=//' \
+                | grep -oE '(CORECLR_ENABLE_PROFILING|CORECLR_PROFILER|NEW_RELIC_APP_NAME)=[^" ]*' > "$snapshot" || true
+            fi
+            enabled=$(sed -n 's/^CORECLR_ENABLE_PROFILING=//p' "$snapshot" | tail -n 1)
+            other=$(sed -n 's/^CORECLR_PROFILER=//p' "$snapshot" | tail -n 1)
+            if [[ "$enabled" != "1" || -z "$other" || "${other^^}" == "$NR_PROFILER" ]]
+            then
+              other=""
+            fi
+            if [[ -n "$other" ]]
+            then
+              echo "Skipping ${sn}: it sets CORECLR_PROFILER=${other}, the profiler of another product. The .NET runtime loads only one profiler, so the New Relic agent would replace it. To use New Relic for this service, remove that setting and run the installer again." >&2
+            else
+              services="${services} ${sn}"
+            fi
+          done
+
+          if [[ -z "$services" ]]
+          then
+            echo "Every .NET service found already uses the profiler of another product, so the New Relic .NET agent was not installed. The .NET runtime loads only one profiler. To use New Relic, remove the other CORECLR_PROFILER setting and run the installer again." >&2
+            exit 142
+          fi
+          printf '%s\n' $services > "{{.DOTNET_WORK_DIR}}/dotnet_services.txt"
+
     # Repository, key, and package download happen before any services are stopped,
     # so a network or key failure leaves the customer's services running.
     setup_repo:
@@ -216,6 +268,35 @@ install:
             fi
             rm -f "$errfile"
           }
+
+          # Behind a proxy, the CLI runs with HTTPS_PROXY set, and the tasks inherit it. curl and wget
+          # read it, but sudo's env_reset removes the proxy variables (the sudoers default on Ubuntu,
+          # Debian, RHEL, Amazon Linux and SLES), so apt-get, yum and zypper would bypass the proxy.
+          # So sudo passes them through, in the environment rather than on the command line (apt -o,
+          # yum --setopt), where any local user could see proxy credentials in ps. The apt repository
+          # is http://, and wget reads only the lowercase names, so those default to HTTPS_PROXY.
+          if [[ -n "${HTTPS_PROXY:-}${https_proxy:-}${HTTP_PROXY:-}${http_proxy:-}" ]]
+          then
+            if [[ -n "${HTTPS_PROXY:-}${https_proxy:-}" ]]
+            then
+              export HTTPS_PROXY="${HTTPS_PROXY:-$https_proxy}"
+              export https_proxy="${https_proxy:-$HTTPS_PROXY}" HTTP_PROXY="${HTTP_PROXY:-${http_proxy:-$HTTPS_PROXY}}"
+              export http_proxy="${http_proxy:-$HTTP_PROXY}"
+            fi
+            if [[ -n "${NO_PROXY:-}${no_proxy:-}" ]]
+            then
+              export NO_PROXY="${NO_PROXY:-$no_proxy}" no_proxy="${no_proxy:-$NO_PROXY}"
+            fi
+            # A sudoers rule without SETENV (or ALL) refuses --preserve-env, so if the probe fails, plain sudo
+            # is used, and the package managers use only a proxy set in their own configuration.
+            # (-n keeps the probe from prompting for a password.)
+            if command sudo -n --preserve-env=HTTPS_PROXY true >/dev/null 2>&1
+            then
+              sudo() { command sudo --preserve-env=HTTPS_PROXY,https_proxy,HTTP_PROXY,http_proxy,NO_PROXY,no_proxy "$@"; }
+            else
+              echo "Couldn't confirm that sudo passes the proxy variables (sudo -n --preserve-env=HTTPS_PROXY true failed), so the proxy isn't passed to apt-get, yum and zypper, which use only a proxy set in their own configuration. If a download fails, run the installer as root or allow SETENV in sudoers."
+            fi
+          fi
 
           IS_YUM_INSTALLED=$(which yum 2>&1 || true)
           IS_ZYPPER_INSTALLED=$(which zypper 2>/dev/null || true)
@@ -356,32 +437,82 @@ install:
             sudo ZYPP_LOCK_TIMEOUT=300 zypper -n --quiet install --force --download-only newrelic-dotnet-agent
           elif [[ -z "$IS_YUM_INSTALLED" ]]
           then
-            # apt-get can transiently fail with exit 100 ("Unable to lock directory
-            # /var/lib/apt/lists/") if another process (e.g. unattended-upgrades,
-            # cloud-init) is holding the apt/dpkg lock. Retry with backoff instead
-            # of failing the whole install on that transient contention.
+            # Runs sudo apt-get with the given arguments. apt-get exits 100 both when another process
+            # (e.g. unattended-upgrades, cloud-init) holds the apt/dpkg lock and for any other error,
+            # so a lock is told apart by apt's message, which LC_ALL=C keeps in English whatever the host's
+            # locale. Only a lock is retried, and reported as a lock (27) if it is never released; any
+            # other failure exits 34 and shows apt's error. An exit 100 without a known lock message is
+            # retried twice first, in case it is a lock worded in a way the list doesn't match.
+            # Options, before the apt-get arguments: --lock-timeout <seconds> (default 30) is passed as
+            # DPkg::Lock::Timeout, which makes apt 1.9.11+ wait that long for the dpkg lock on each attempt
+            # (older apt ignores it); --allow-failure shows any other failure and returns its exit code.
             run_apt_with_retry() {
               local max_attempts=10
               local delay=3
               local attempt=1
-              while [ $attempt -le $max_attempts ]; do
-                "$@" && return 0
-                echo "apt-get is locked by another process, retrying in ${delay}s (attempt ${attempt}/${max_attempts})..." >&2
-                sleep $delay
-                attempt=$((attempt + 1))
+              local lock_timeout=30
+              local allow_failure=0
+              local unknown_retries=0
+              local err_file rc first_error
+              while :; do
+                case "$1" in
+                  --allow-failure) allow_failure=1; shift ;;
+                  --lock-timeout) lock_timeout=$2; shift 2 ;;
+                  *) break ;;
+                esac
               done
-              echo "Giving up: apt-get is still locked by another process after ${max_attempts} attempts." >&2
+              err_file=$(mktemp)
+              while true; do
+                # "|| rc=$?" keeps the task shell's errexit from exiting on apt's failure
+                rc=0
+                # env sets LC_ALL whatever sudo's env_keep/env_reset settings are
+                sudo env LC_ALL=C apt-get -o DPkg::Lock::Timeout=${lock_timeout} "$@" 2> "$err_file" || rc=$?
+                if [ $rc -eq 0 ]
+                then
+                  cat "$err_file" >&2
+                  rm -f "$err_file"
+                  return 0
+                fi
+                if [ $rc -eq 100 ] && grep -qE 'Could not get lock|Unable to acquire the dpkg frontend lock|Unable to lock|is held by process|is locked by another process' "$err_file"
+                then
+                  [ $attempt -ge $max_attempts ] && break
+                  echo "apt-get is locked by another process, retrying in ${delay}s (attempt ${attempt}/${max_attempts})..." >&2
+                  attempt=$((attempt + 1))
+                elif [ $rc -eq 100 ] && [ $allow_failure -eq 0 ] && [ $unknown_retries -lt 2 ]
+                then
+                  unknown_retries=$((unknown_retries + 1))
+                  echo "apt-get $* failed (exit 100) without a known lock message, retrying in ${delay}s in case the apt/dpkg lock is held (${unknown_retries}/2)..." >&2
+                else
+                  if [ $allow_failure -eq 1 ]
+                  then
+                    cat "$err_file" >&2
+                    rm -f "$err_file"
+                    return $rc
+                  fi
+                  # apt's last line is usually a generic summary, so the final line shows its first error.
+                  first_error=$(grep -m 1 '^E:' "$err_file" || tail -n 1 "$err_file")
+                  echo "apt-get error output:" >&2
+                  tail -n 20 "$err_file" >&2
+                  rm -f "$err_file"
+                  echo "apt-get $* failed (exit ${rc}): ${first_error}" >&2
+                  exit 34
+                fi
+                sleep $delay
+              done
+              echo "Giving up: apt-get is still locked by another process after ${max_attempts} attempts:" >&2
+              tail -n 5 "$err_file" >&2
+              rm -f "$err_file"
               exit 27
             }
 
             # gpg builds the keyring below, but minimal Debian/Ubuntu installs and container images
             # ship only gpgv. This runs before the New Relic source is written, but a failed earlier
-            # run may have left that source without its keyring, so an update error is tolerated:
-            # apt still refreshes the distro lists, which is all the gnupg install needs.
+            # run may have left that source without its keyring, so an update error other than the lock is
+            # tolerated: apt still refreshes the distro lists, which is all the gnupg install needs.
             if ! command -v gpg >/dev/null 2>&1
             then
-              sudo apt-get update >/dev/null || true
-              run_apt_with_retry sudo apt-get install gnupg -y -qq > /dev/null
+              run_apt_with_retry --allow-failure update >/dev/null || true
+              run_apt_with_retry install gnupg -y -qq > /dev/null
             fi
 
             # Build the keyring in a temp dir so a failed download never touches the existing keyring.
@@ -397,9 +528,14 @@ install:
 
             echo 'deb [signed-by=/usr/share/keyrings/newrelic-apt.gpg] http://apt.newrelic.com/debian/ newrelic non-free' | sudo tee /etc/apt/sources.list.d/newrelic.list > /dev/null
 
-            run_apt_with_retry sudo apt-get -o Acquire::Check-Valid-Until=false update >/dev/null
+            # Refresh only the New Relic source, so a broken or unreachable third-party source on the host
+            # can't fail the install. List-Cleanup=0 keeps apt from deleting the other sources' lists.
+            # Error-Mode=any fails the update when the New Relic source can't be fetched, instead of only
+            # warning, so its error is the one shown (apt versions without it ignore the option).
+            run_apt_with_retry -o Acquire::Check-Valid-Until=false -o Dir::Etc::sourcelist=sources.list.d/newrelic.list \
+              -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 -o APT::Update::Error-Mode=any update >/dev/null
             # --reinstall makes apt download the package even when it is already installed (i.e. on a rerun)
-            run_apt_with_retry sudo apt-get install --download-only --reinstall newrelic-dotnet-agent -y -qq > /dev/null
+            run_apt_with_retry install --download-only --reinstall newrelic-dotnet-agent -y -qq > /dev/null
           else
             # Some yum versions (e.g. Amazon Linux 2) fetch the repository's GPG keys only when they
             # install the package, which needs the network, so import them now. Only the current
@@ -425,10 +561,11 @@ install:
             rm -rf "${REPO_TMP}"
             sudo yum makecache -q
             # Download the package now so install doesn't need the network. On a rerun the agent is
-            # already installed, and install --downloadonly does nothing; reinstall fails if it isn't.
+            # already installed and the install task upgrades it in place, so download the upgrade
+            # (nothing, if it is current). upgrade fails if the agent isn't installed.
             if rpm -q newrelic-dotnet-agent > /dev/null 2>&1
             then
-              sudo yum reinstall -y -q --downloadonly newrelic-dotnet-agent
+              sudo yum upgrade -y -q --downloadonly newrelic-dotnet-agent
             else
               sudo yum install -y -q --downloadonly newrelic-dotnet-agent
             fi
@@ -445,6 +582,9 @@ install:
           done
         - echo "Done stopping services"
 
+    # Removes only the legacy newrelic-netcore20-agent package. An installed newrelic-dotnet-agent
+    # is upgraded in place by the install task, and the drop-in is kept by the configure task, so a
+    # rerun keeps the customer's changes to newrelic.config and the drop-in.
     remove_any_previous:
       ignore_error: true
       cmds:
@@ -459,30 +599,42 @@ install:
           elif [[ -n "$IS_ZYPPER_INSTALLED" ]]
           then
             sudo ZYPP_LOCK_TIMEOUT=300 zypper -n remove newrelic-netcore20-agent >/dev/null 2>&1 || true
-            sudo ZYPP_LOCK_TIMEOUT=300 zypper -n remove newrelic-dotnet-agent >/dev/null 2>&1 || true
           elif [[ -z "$IS_YUM_INSTALLED" ]]
           then
             sudo DEBIAN_FRONTEND=noninteractive dpkg -r newrelic-netcore20-agent >/dev/null 2>&1 || true
-            sudo DEBIAN_FRONTEND=noninteractive dpkg -r newrelic-dotnet-agent >/dev/null 2>&1 || true
           else
             sudo yum remove newrelic-netcore20-agent -y >/dev/null 2>&1 || true
-            sudo yum remove newrelic-dotnet-agent -y >/dev/null 2>&1 || true
           fi
-
-        - |
-          for sn in `cat {{.DOTNET_WORK_DIR}}/dotnet_services.txt`; do
-            if [[ -f "/etc/systemd/system/$sn.d/nr_dotnet_agent_env.conf" ]]
-            then
-              sudo rm -f /etc/systemd/system/$sn.d/nr_dotnet_agent_env.conf
-            fi
-
-            sudo rmdir /etc/systemd/system/$sn.d >/dev/null 2>&1 || true
-          done
         - echo "Done removing previous versions of the agent"
 
     install:
       cmds:
         - |
+          # The same proxy pass-through as in setup_repo (each task cmd runs in its own shell), since
+          # yum and zypper can refresh expired repository metadata when they install.
+          if [[ -n "${HTTPS_PROXY:-}${https_proxy:-}${HTTP_PROXY:-}${http_proxy:-}" ]]
+          then
+            if [[ -n "${HTTPS_PROXY:-}${https_proxy:-}" ]]
+            then
+              export HTTPS_PROXY="${HTTPS_PROXY:-$https_proxy}"
+              export https_proxy="${https_proxy:-$HTTPS_PROXY}" HTTP_PROXY="${HTTP_PROXY:-${http_proxy:-$HTTPS_PROXY}}"
+              export http_proxy="${http_proxy:-$HTTP_PROXY}"
+            fi
+            if [[ -n "${NO_PROXY:-}${no_proxy:-}" ]]
+            then
+              export NO_PROXY="${NO_PROXY:-$no_proxy}" no_proxy="${no_proxy:-$NO_PROXY}"
+            fi
+            # A sudoers rule without SETENV (or ALL) refuses --preserve-env, so if the probe fails, plain sudo
+            # is used, and the package managers use only a proxy set in their own configuration.
+            # (-n keeps the probe from prompting for a password.)
+            if command sudo -n --preserve-env=HTTPS_PROXY true >/dev/null 2>&1
+            then
+              sudo() { command sudo --preserve-env=HTTPS_PROXY,https_proxy,HTTP_PROXY,http_proxy,NO_PROXY,no_proxy "$@"; }
+            else
+              echo "Couldn't confirm that sudo passes the proxy variables (sudo -n --preserve-env=HTTPS_PROXY true failed), so the proxy isn't passed to apt-get, yum and zypper, which use only a proxy set in their own configuration. If a download fails, run the installer as root or allow SETENV in sudoers."
+            fi
+          fi
+
           IS_YUM_INSTALLED=$(which yum 2>&1 || true)
           IS_ZYPPER_INSTALLED=$(which zypper 2>/dev/null || true)
           IS_APT_INSTALLED=$(which apt-get 2>/dev/null || true)
@@ -527,23 +679,73 @@ install:
             sudo ZYPP_LOCK_TIMEOUT=300 zypper -n --quiet install newrelic-dotnet-agent
           elif [[ -z "$IS_YUM_INSTALLED" ]]
           then
-            # Same lock-contention retry as in setup_repo (each task cmd runs in its own shell).
+            # Same apt-get wrapper as in setup_repo (each task cmd runs in its own shell).
             run_apt_with_retry() {
               local max_attempts=10
               local delay=3
               local attempt=1
-              while [ $attempt -le $max_attempts ]; do
-                "$@" && return 0
-                echo "apt-get is locked by another process, retrying in ${delay}s (attempt ${attempt}/${max_attempts})..." >&2
-                sleep $delay
-                attempt=$((attempt + 1))
+              local lock_timeout=30
+              local allow_failure=0
+              local unknown_retries=0
+              local err_file rc first_error
+              while :; do
+                case "$1" in
+                  --allow-failure) allow_failure=1; shift ;;
+                  --lock-timeout) lock_timeout=$2; shift 2 ;;
+                  *) break ;;
+                esac
               done
-              echo "Giving up: apt-get is still locked by another process after ${max_attempts} attempts." >&2
+              err_file=$(mktemp)
+              while true; do
+                # "|| rc=$?" keeps the task shell's errexit from exiting on apt's failure
+                rc=0
+                # env sets LC_ALL whatever sudo's env_keep/env_reset settings are
+                sudo env LC_ALL=C apt-get -o DPkg::Lock::Timeout=${lock_timeout} "$@" 2> "$err_file" || rc=$?
+                if [ $rc -eq 0 ]
+                then
+                  cat "$err_file" >&2
+                  rm -f "$err_file"
+                  return 0
+                fi
+                if [ $rc -eq 100 ] && grep -qE 'Could not get lock|Unable to acquire the dpkg frontend lock|Unable to lock|is held by process|is locked by another process' "$err_file"
+                then
+                  [ $attempt -ge $max_attempts ] && break
+                  echo "apt-get is locked by another process, retrying in ${delay}s (attempt ${attempt}/${max_attempts})..." >&2
+                  attempt=$((attempt + 1))
+                elif [ $rc -eq 100 ] && [ $allow_failure -eq 0 ] && [ $unknown_retries -lt 2 ]
+                then
+                  unknown_retries=$((unknown_retries + 1))
+                  echo "apt-get $* failed (exit 100) without a known lock message, retrying in ${delay}s in case the apt/dpkg lock is held (${unknown_retries}/2)..." >&2
+                else
+                  if [ $allow_failure -eq 1 ]
+                  then
+                    cat "$err_file" >&2
+                    rm -f "$err_file"
+                    return $rc
+                  fi
+                  # apt's last line is usually a generic summary, so the final line shows its first error.
+                  first_error=$(grep -m 1 '^E:' "$err_file" || tail -n 1 "$err_file")
+                  echo "apt-get error output:" >&2
+                  tail -n 20 "$err_file" >&2
+                  rm -f "$err_file"
+                  echo "apt-get $* failed (exit ${rc}): ${first_error}" >&2
+                  exit 34
+                fi
+                sleep $delay
+              done
+              echo "Giving up: apt-get is still locked by another process after ${max_attempts} attempts:" >&2
+              tail -n 5 "$err_file" >&2
+              rm -f "$err_file"
               exit 27
             }
 
-            # The repository was set up and the package downloaded in setup_repo
-            run_apt_with_retry sudo apt-get install newrelic-dotnet-agent -y -qq > /dev/null
+            # The repository was set up and the package downloaded in setup_repo. An installed agent
+            # is upgraded in place. newrelic.config is a conffile: if the customer changed it and the
+            # new version changes it too, dpkg would prompt (and fail without a terminal), so keep the
+            # customer's file. dpkg saves the new default next to it as newrelic.config.dpkg-dist.
+            # The services are stopped by now, so a held lock is waited out for at most about 90s
+            # (10 attempts of a 6s lock timeout and a 3s delay) before reporting it.
+            run_apt_with_retry --lock-timeout 6 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold install newrelic-dotnet-agent -y -qq > /dev/null
           else
             sudo yum install newrelic-dotnet-agent -q -y
           fi
@@ -552,31 +754,304 @@ install:
     configure:
       cmds:
         - |
-          for sn in `cat {{.DOTNET_WORK_DIR}}/dotnet_services.txt`; do
-            if [[ ! -d "/etc/systemd/system/${sn}.d" ]]
+          # Prints the first <application><name> of a newrelic.config, unless it is the package default
+          config_app_name() {
+            sudo cat "$1" 2>/dev/null | tr '\r\n' '  ' \
+              | sed -e 's/<!--\([^-]\|-[^-]\)*-->//g' \
+              | grep -o '<application[[:space:]>].*' | sed 's|</application>.*||' \
+              | grep -o '<name>[^<]*</name>' | sed -e 's/<[^>]*>//g' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
+              | grep -v -x -e '' -e 'My Application' | head -n 1
+          }
+
+          # Exits 0 if a newrelic.config sets <proxy host=...> (outside comments)
+          config_has_proxy() {
+            sudo cat "$1" 2>/dev/null | tr '\r\n' '  ' \
+              | sed -e 's/<!--\([^-]\|-[^-]\)*-->//g' \
+              | grep -q '<proxy[[:space:]][^>]*host='
+          }
+
+          # Prints the newrelic.config the agent of service $1 reads: the first one it finds in the app's
+          # directory, the service's WorkingDirectory=, and CORECLR_NEWRELIC_HOME
+          agent_config() {
+            local work_dir exec_argv app_dir arg exec_path config
+            # sed removes the Name= prefix, as in skip_other_profilers (systemd 219 support)
+            work_dir=$(systemctl show -p WorkingDirectory "$1" 2>/dev/null | sed -e 's/^WorkingDirectory=//' -e 's/^[-!]*//')
+            # The app's directory: the first .dll argument of ExecStart= (dotnet app.dll), or the
+            # executable's directory for an apphost or self-contained app
+            exec_argv=$(systemctl show -p ExecStart "$1" 2>/dev/null | sed -n 's/.*argv\[\]=\([^;]*\);.*/\1/p' | head -n 1)
+            app_dir=""
+            for arg in $exec_argv; do
+              if [[ "$arg" == *.dll ]]
+              then
+                # A relative path is relative to the service's WorkingDirectory= (/ if unset)
+                if [[ "$arg" != /* ]]
+                then
+                  arg="${work_dir:-}/${arg}"
+                fi
+                app_dir=$(dirname "$arg")
+                break
+              fi
+            done
+            exec_path=$(printf '%s\n' $exec_argv | head -n 1)
+            if [[ -z "$app_dir" && -n "$exec_path" && "$(basename "$exec_path")" != "dotnet" ]]
             then
-              sudo mkdir -p "/etc/systemd/system/${sn}.d"
+              app_dir=$(dirname "$exec_path")
             fi
-            # The drop-in holds the license key, so only root may read it. Create it empty with
-            # mode 600 before writing the key, so it is never world-readable.
-            sudo install -m 600 -o root -g root /dev/null "/etc/systemd/system/${sn}.d/nr_dotnet_agent_env.conf"
-            cat << EOF | sudo tee "/etc/systemd/system/${sn}.d/nr_dotnet_agent_env.conf" >/dev/null
+            for config in "${app_dir:+${app_dir}/newrelic.config}" "${work_dir:+${work_dir}/newrelic.config}" /usr/local/newrelic-dotnet-agent/newrelic.config; do
+              if [[ -n "$config" ]] && sudo test -f "$config"
+              then
+                printf '%s\n' "$config"
+                return 0
+              fi
+            done
+          }
+
+          # Decodes the %XX escapes of a URL part. The value goes through stdin, not the command line.
+          url_decode() {
+            printf '%s\n' "$1" | LC_ALL=C awk '{
+              out = ""; n = length($0)
+              for (i = 1; i <= n; i++) {
+                c = substr($0, i, 1)
+                hi = index("0123456789abcdef", tolower(substr($0, i + 1, 1)))
+                lo = index("0123456789abcdef", tolower(substr($0, i + 2, 1)))
+                if (c == "%" && i + 2 <= n && hi && lo) { c = sprintf("%c", (hi - 1) * 16 + lo - 1); i += 2 }
+                out = out c
+              }
+              printf "%s", out
+            }'
+          }
+
+          # Prints NAME="value" for an EnvironmentFile=, escaping the characters systemd unescapes in double quotes
+          env_line() {
+            printf '%s="%s"\n' "$1" "$(printf '%s' "$2" | sed 's/[\\"$`]/\\&/g')"
+          }
+
+          # The agent's proxy, from the HTTPS_PROXY the CLI runs with: [scheme://][user[:password]@]host[:port][/path].
+          # The agent gets its own NEW_RELIC_PROXY_* settings instead of HTTPS_PROXY, which would also send
+          # the app's own requests through the proxy. Credentials should be URL-encoded, but an unencoded
+          # @ or / in them still works: the host follows the last @. (So an @ in the path isn't supported.)
+          proxy_url="${HTTPS_PROXY:-${https_proxy:-}}"
+          proxy_host=""
+          if [[ -n "$proxy_url" ]]
+          then
+            proxy_scheme="http"
+            proxy_rest="$proxy_url"
+            if [[ "$proxy_rest" == *://* ]]
+            then
+              proxy_scheme=$(printf '%s' "${proxy_rest%%://*}" | tr '[:upper:]' '[:lower:]')
+              proxy_rest="${proxy_rest#*://}"
+            fi
+            proxy_userinfo=""
+            if [[ "$proxy_rest" == *@* ]]
+            then
+              proxy_userinfo="${proxy_rest%@*}"
+              proxy_rest="${proxy_rest##*@}"
+            fi
+            proxy_authority="${proxy_rest%%/*}"
+            proxy_path=""
+            if [[ "$proxy_rest" == */?* ]]
+            then
+              proxy_path="/${proxy_rest#*/}"
+            fi
+            proxy_port=""
+            if [[ "$proxy_authority" == \[* ]]
+            then
+              # IPv6 address: [::1]:3128
+              proxy_host="${proxy_authority%%]*}]"
+              proxy_port="${proxy_authority#*]}"
+              proxy_port="${proxy_port#:}"
+            elif [[ "$proxy_authority" == *:* ]]
+            then
+              proxy_host="${proxy_authority%:*}"
+              proxy_port="${proxy_authority##*:}"
+            else
+              proxy_host="$proxy_authority"
+            fi
+            if [[ -z "$proxy_port" ]]
+            then
+              proxy_port=80
+              if [[ "$proxy_scheme" == "https" ]]; then proxy_port=443; fi
+            fi
+            if [[ "$proxy_scheme" != "http" && "$proxy_scheme" != "https" ]] || [[ -z "$proxy_host" || "$proxy_host" == "[]" ]] \
+              || ! [[ "$proxy_port" =~ ^[1-9][0-9]{0,4}$ ]] || (( proxy_port > 65535 ))
+            then
+              echo "The .NET agent was not configured to use a proxy: HTTPS_PROXY is not a valid http:// or https:// proxy URL. To use one, set the proxy in newrelic.config."
+              proxy_host=""
+            elif [[ "$proxy_scheme" == "https" ]]
+            then
+              # The agent prefixes http:// to a host without a scheme
+              proxy_host="https://${proxy_host}"
+            fi
+            # The agent has no NO_PROXY setting, so if NO_PROXY excludes the collector, it doesn't get the proxy
+            if [[ -n "$proxy_host" ]]
+            then
+              # One entry per line, so a * entry isn't expanded as a glob. An entry matches without a leading
+              # * or . and without a :port (*.newrelic.com, .newrelic.com and newrelic.com:443 all match).
+              no_proxy_entry=$(printf '%s\n' "${NO_PROXY:-},${no_proxy:-}" | tr ',' '\n' | tr -d ' \t' | tr '[:upper:]' '[:lower:]' \
+                | while IFS= read -r entry; do
+                    domain="${entry#\*}"
+                    domain="${domain#.}"
+                    domain="${domain%%:*}"
+                    if [[ "$entry" == "*" ]]
+                    then
+                      domain="*"
+                    fi
+                    case "$domain" in
+                      '*'|newrelic.com|nr-data.net|eu01.nr-data.net|*collector*.newrelic.com|*collector*.nr-data.net) printf '%s\n' "$entry"; break ;;
+                    esac
+                  done)
+              if [[ -n "$no_proxy_entry" ]]
+              then
+                echo "The .NET agent was not configured to use the proxy: NO_PROXY (${no_proxy_entry}) excludes the New Relic collector."
+                proxy_host=""
+              fi
+            fi
+            proxy_user=""
+            proxy_pass=""
+            if [[ -n "$proxy_userinfo" ]]
+            then
+              proxy_user=$(url_decode "${proxy_userinfo%%:*}")
+              if [[ "$proxy_userinfo" == *:* ]]
+              then
+                proxy_pass=$(url_decode "${proxy_userinfo#*:}")
+              fi
+            fi
+          fi
+
+          for sn in `cat {{.DOTNET_WORK_DIR}}/dotnet_services.txt`; do
+            dropin_dir="/etc/systemd/system/${sn}.d"
+            dropin="${dropin_dir}/nr_dotnet_agent_env.conf"
+            env_file="${dropin_dir}/nr_dotnet_agent.env"
+            sudo mkdir -p "$dropin_dir"
+
+            # The license key goes in an EnvironmentFile= that only root can read. Environment=
+            # settings are readable by any local user (systemctl show -p Environment), but the
+            # contents of an EnvironmentFile= are not. Create the file empty with mode 600 before
+            # writing the key, so it is never world-readable.
+            sudo install -m 600 -o root -g root /dev/null "$env_file"
+            printf 'NEW_RELIC_LICENSE_KEY=%s\n' "{{.NEW_RELIC_LICENSE_KEY}}" | sudo tee "$env_file" >/dev/null
+
+            # The proxy goes in the same file, since its URL can hold credentials. The file is rewritten on
+            # every run, so a rerun with a changed or no HTTPS_PROXY updates or removes it. A proxy the
+            # customer set in the drop-in (the EnvironmentFile= would override it) or in the newrelic.config
+            # the agent reads (the NEW_RELIC_PROXY_* variables would override it) is kept.
+            if [[ -n "$proxy_host" ]]
+            then
+              config=$(agent_config "$sn")
+              if [[ -f "$dropin" ]] && sudo grep -Eq '^[[:space:]]*Environment=.*NEW_RELIC_PROXY_HOST=' "$dropin"
+              then
+                echo "Keeping the proxy settings of ${sn} in ${dropin}"
+              elif [[ -n "$config" ]] && config_has_proxy "$config"
+              then
+                echo "Keeping the proxy settings of ${sn} in ${config}"
+              else
+                {
+                  env_line NEW_RELIC_PROXY_HOST "$proxy_host"
+                  env_line NEW_RELIC_PROXY_PORT "$proxy_port"
+                  if [[ -n "$proxy_path" && "$proxy_path" != "/" ]]; then env_line NEW_RELIC_PROXY_URI_PATH "$proxy_path"; fi
+                  if [[ -n "$proxy_user" ]]; then env_line NEW_RELIC_PROXY_USER "$proxy_user"; fi
+                  if [[ -n "$proxy_pass" ]]; then env_line NEW_RELIC_PROXY_PASS "$proxy_pass"; fi
+                } | sudo tee -a "$env_file" >/dev/null
+                echo "Configured the .NET agent of ${sn} to use the proxy ${proxy_host}:${proxy_port}"
+                if [[ "$proxy_host" == https://* && -z "${https_warned:-}" ]]
+                then
+                  echo "HTTPS_PROXY is an https:// proxy, which the .NET agent supports only in apps on .NET 8 or later. For an older app, use an http:// proxy URL or set the proxy in newrelic.config."
+                  https_warned=1
+                fi
+              fi
+            fi
+
+            nr_region="{{.NEW_RELIC_REGION}}"
+            staging=0
+            if [[ "${nr_region^^}" == "STAGING" ]]; then
+              staging=1
+            fi
+            staging_host='Environment="NEW_RELIC_HOST=staging-collector.newrelic.com"'
+
+            # A rerun keeps the existing drop-in and its customer edits. It only moves the license key
+            # that older versions of this recipe wrote into the drop-in to the EnvironmentFile=, and
+            # adds or removes the staging collector line this recipe writes so it matches the region
+            # (a NEW_RELIC_HOST the customer set is kept).
+            if [[ -f "$dropin" ]]
+            then
+              # Contract with the rollback in the start task (NR-631241): this marker says the drop-in
+              # existed before this run and holds customer settings, so a rollback renames it to
+              # nr_dotnet_agent_env.conf.disabled instead of deleting it, and keeps nr_dotnet_agent.env,
+              # so renaming the drop-in back restores a working agent with its license key.
+              touch "{{.DOTNET_WORK_DIR}}/kept_dropin.${sn}"
+              updated=$(sudo cat "$dropin" \
+                | sed -E '/^[[:space:]]*Environment="?NEW_RELIC_LICENSE_KEY=[^"[:space:]]*"?[[:space:]]*$/d' \
+                | awk -v staging="$staging" -v host="$staging_host" '
+                    !staging && $0 == host { next }
+                    /NEW_RELIC_HOST=/ { has_host = 1 }
+                    { print }
+                    END { if (staging && !has_host) print host }' \
+                | awk -v line="EnvironmentFile=-${env_file}" -v env="$env_file" '
+                    $0 ~ "^[[:space:]]*EnvironmentFile=-?" env { done = 1 }
+                    { lines[NR] = $0 }
+                    END {
+                      for (i = 1; i <= NR; i++) {
+                        print lines[i]
+                        if (!done && lines[i] ~ /^[[:space:]]*\[Service\][[:space:]]*$/) { print line; done = 1 }
+                      }
+                      if (!done) { print "[Service]"; print line }
+                    }')
+              if [[ "$updated" != "$(sudo cat "$dropin")" ]]
+              then
+                printf '%s\n' "$updated" | sudo tee "$dropin" >/dev/null
+              fi
+              # Once the drop-in has no key, it doesn't need to be private (systemd warns about unit files that aren't world-readable)
+              if ! sudo grep -q 'NEW_RELIC_LICENSE_KEY=' "$dropin"
+              then
+                sudo chmod 644 "$dropin"
+              fi
+              echo "Kept the existing New Relic settings in ${dropin}"
+              continue
+            fi
+
+            # Keep an app name the customer already set: the agent prefers NEW_RELIC_APP_NAME over
+            # newrelic.config, so setting it would rename an app that already reports. The agent
+            # reads the first newrelic.config it finds in the app's directory, the service's
+            # WorkingDirectory=, and CORECLR_NEWRELIC_HOME. (An app setting NewRelic.AppName in
+            # appsettings.json has priority over NEW_RELIC_APP_NAME, so it needs no check.)
+            # skip_other_profilers saved the variables of the running process before stop.
+            app_name_source=""
+            if grep -q '^NEW_RELIC_APP_NAME=' "{{.DOTNET_WORK_DIR}}/environ.${sn}" 2>/dev/null
+            then
+              app_name_source="the environment of the running ${sn}"
+            fi
+            if [[ -z "$app_name_source" ]]
+            then
+              config=$(agent_config "$sn")
+              if [[ -n "$config" && -n "$(config_app_name "$config")" ]]
+              then
+                app_name_source="$config"
+              fi
+            fi
+
+            sudo install -m 644 -o root -g root /dev/null "$dropin"
+            cat << EOF | sudo tee "$dropin" >/dev/null
           [Service]
           Environment="CORECLR_ENABLE_PROFILING=1"
           Environment="CORECLR_PROFILER={36032161-FFC0-4B61-B559-F6C5D41BAE5A}"
           Environment="CORECLR_NEWRELIC_HOME=/usr/local/newrelic-dotnet-agent"
           Environment="CORECLR_PROFILER_PATH=/usr/local/newrelic-dotnet-agent/libNewRelicProfiler.so"
-          Environment="NEW_RELIC_LICENSE_KEY={{.NEW_RELIC_LICENSE_KEY}}"
-          Environment="NEW_RELIC_APP_NAME=${sn}"
+          EnvironmentFile=-${env_file}
           Environment="NEW_RELIC_APPLICATION_LOGGING_ENABLED=true"
           Environment="NEW_RELIC_APPLICATION_LOGGING_FORWARDING_ENABLED=true"
           Environment="NEW_RELIC_LABELS={{.NEW_RELIC_CLI_TAGS}}"
           EOF
 
-            nr_region="{{.NEW_RELIC_REGION}}"
-            if [[ "${nr_region^^}" == "STAGING" ]]; then
+            if [[ -n "$app_name_source" ]]
+            then
+              echo "Keeping the app name of ${sn} that is set in ${app_name_source}"
+            else
+              echo "Environment=\"NEW_RELIC_APP_NAME=${sn}\"" | sudo tee -a "$dropin" >/dev/null
+            fi
+
+            if [[ "$staging" == "1" ]]; then
               echo Detected running in STAGING, configuring agent to report to staging
-              echo "Environment=\"NEW_RELIC_HOST=staging-collector.newrelic.com\"" |sudo tee -a "/etc/systemd/system/${sn}.d/nr_dotnet_agent_env.conf" >/dev/null
+              echo "$staging_host" |sudo tee -a "$dropin" >/dev/null
             fi
 
           done
@@ -708,6 +1183,8 @@ install:
             fi
           fi
 
+    # A failed validation only prints a warning, as on Windows: the agent is already installed and the
+    # services were restarted with it, so failing here would report a working install as failed.
     cli_validate:
       # The keys go through the environment, not the command line, where any local user could see them in ps.
       env:
@@ -716,7 +1193,13 @@ install:
         NEW_RELIC_ACCOUNT_ID: "{{.NEW_RELIC_ACCOUNT_ID}}"
         NEW_RELIC_LICENSE_KEY: "{{.NEW_RELIC_LICENSE_KEY}}"
       cmds:
-        - sudo --preserve-env=NEW_RELIC_REGION,NEW_RELIC_API_KEY,NEW_RELIC_ACCOUNT_ID,NEW_RELIC_LICENSE_KEY /usr/local/bin/newrelic diagnose validate
+        - |
+          # Task runs each command with errexit on, so catch the exit code with ||
+          validate_code=0
+          sudo --preserve-env=NEW_RELIC_REGION,NEW_RELIC_API_KEY,NEW_RELIC_ACCOUNT_ID,NEW_RELIC_LICENSE_KEY /usr/local/bin/newrelic diagnose validate || validate_code=$?
+          if [ "$validate_code" -ne 0 ]; then
+            echo "Warning: New Relic CLI validation exited with a non-zero code (${validate_code}). The .NET Agent was installed, but reporting data to New Relic could not be confirmed."
+          fi
 
     ensure_sites_started:
       ignore_error: true
@@ -730,32 +1213,162 @@ install:
             pid=$(systemctl show --property MainPID $sn 2>/dev/null | sed 's/MainPID=//')
             echo "${pid}" >> {{.DOTNET_WORK_DIR}}/dotnet_service_pids.txt
           done
-        # For each PID, get the port(s) it is listening on by inspecting /proc/${pid}/fd (open files)
-        # and comparing them with open TCP ports in /proc/net/tcp
+        # For each PID, find the TCP ports it listens on (IPv4 and IPv6): match the inodes of its open
+        # sockets (/proc/${pid}/fd) exactly against the inode column of the LISTEN (0A) sockets in
+        # /proc/net/tcp and /proc/net/tcp6. Writes "<host> <port>" lines, with the hex address and port decoded.
         - |
-          realAwk=$(readlink -f $(which awk))
-          awkArgs=''
-          if [[ "${realAwk}" == "/usr/bin/gawk" ]]; then
-            awkArgs="--non-decimal-data"
-          fi
+          touch "{{.DOTNET_WORK_DIR}}/listeners.txt"
           for pid in `cat {{.DOTNET_WORK_DIR}}/dotnet_service_pids.txt`; do
-            for socket in $(sudo ls -l /proc/${pid}/fd |grep socket |sed 's/.*\[//' |sed 's/\]//' |uniq); do
-              hexport=$(sudo grep ${socket} /proc/net/tcp |awk '{print $2}' |cut -d':' -f2)
-              if [[ "${hexport}" -ne "" ]]; then
-                echo "${hexport}" | awk $awkArgs '{ printf("%d\n","0x"$1) }' | tee -a {{.DOTNET_WORK_DIR}}/ports.txt
-              fi
-            done
+            inodes=$(sudo ls -l /proc/${pid}/fd 2>/dev/null | sed -n 's/.*socket:\[\([0-9]*\)\]$/\1/p' | tr '\n' ' ')
+            sudo cat /proc/net/tcp /proc/net/tcp6 2>/dev/null | awk -v inodes=" ${inodes} " '
+              function hex(h,   i, n) { n = 0; for (i = 1; i <= length(h); i++) n = n * 16 + index("0123456789ABCDEF", toupper(substr(h, i, 1))) - 1; return n }
+              # Each 32-bit word of the address is in host byte order (little-endian on x86_64 and aarch64)
+              function word(w) { return substr(w, 7, 2) substr(w, 5, 2) substr(w, 3, 2) substr(w, 1, 2) }
+              $4 == "0A" && index(inodes, " " $10 " ") {
+                split($2, a, ":")
+                if (a[1] == "00000000") host = "127.0.0.1"
+                else if (a[1] == "00000000000000000000000000000000") host = "[::1]"
+                else if (length(a[1]) == 8) { w = word(a[1]); host = hex(substr(w, 1, 2)) "." hex(substr(w, 3, 2)) "." hex(substr(w, 5, 2)) "." hex(substr(w, 7, 2)) }
+                else { s = ""; for (j = 1; j <= 32; j += 8) s = s word(substr(a[1], j, 8)); host = "[" substr(s, 1, 4); for (j = 5; j <= 32; j += 4) host = host ":" substr(s, j, 4); host = host "]" }
+                port = hex(a[2])
+                if (!seen[port]++) print host, port
+              }' >> "{{.DOTNET_WORK_DIR}}/listeners.txt"
           done
-        # Get the root (/) URL for the service listening on each port found
+        # Get the root (/) URL for the service listening on each port found. Use https if the port does not answer http.
         - |
-          for pn in `cat {{.DOTNET_WORK_DIR}}/ports.txt`; do
-            echo "Pinging http://localhost:$pn"
+          while read -r host port; do
+            url="http://${host}:${port}/"
+            if ! curl --silent --output /dev/null --max-time 5 "$url"; then
+              curl --silent --insecure --output /dev/null --max-time 5 "https://${host}:${port}/" && url="https://${host}:${port}/"
+            fi
+            echo "Pinging ${url}"
             for i in {1..3}; do
               sleep 1
-              curl --silent http://localhost:$pn > /dev/null || true
+              curl --silent --insecure --output /dev/null --max-time 10 "$url" || true
             done
-          done
+          done < "{{.DOTNET_WORK_DIR}}/listeners.txt"
         - echo "Done pinging sites"
+
+    # Informational only: reports, for each service, whether its .NET agent connected to New Relic, and where the
+    # agent and profiler logs are if it did not. An agent that does not connect (for example, because the license key
+    # is not valid) does not fail the install. Waits up to 90 seconds in total for the agents to connect.
+    report_agent_status:
+      ignore_error: true
+      cmds:
+        - |
+          # The first of the given variables that is set in the environment of process $1
+          env_of() {
+            local pid=$1
+            shift
+            for name in "$@"; do
+              value=$(sudo cat /proc/${pid}/environ 2>/dev/null | tr '\0' '\n' | sed -n "s/^${name}=//p" | head -n 1)
+              if [[ -n "$value" ]]; then
+                echo "$value"
+                return
+              fi
+            done
+          }
+
+          # Prints the status of service $1 and, unless it connected, where its logs are. Sets pending=1 while it has
+          # not connected yet. Only the agent log lines that its current process (matched by "[pid: <pid>, ") wrote
+          # since it started count, read from the agent log files modified since then.
+          check_service() {
+            local sn=$1
+            local pid=$(systemctl show --property MainPID $sn 2>/dev/null | sed 's/MainPID=//')
+            if [[ -z "$pid" || "$pid" == "0" ]]; then
+              echo "  ${sn}: not running"
+              return
+            fi
+            local home=$(env_of $pid CORECLR_NEW_RELIC_HOME CORECLR_NEWRELIC_HOME)
+            home=${home:-/usr/local/newrelic-dotnet-agent}
+            local log_dir=$(env_of $pid NEW_RELIC_LOG_DIRECTORY NEWRELIC_LOG_DIRECTORY)
+            if [[ -z "$log_dir" ]]; then
+              log_dir=$(sed -n -e 's/<!--.*-->//g' -e 's/.*<log [^>]*directory="\([^"]*\)".*/\1/p' "${home}/newrelic.config" 2>/dev/null | head -n 1)
+            fi
+            log_dir=${log_dir:-${home}/logs}
+            local profiler_dir=$(env_of $pid NEW_RELIC_PROFILER_LOG_DIRECTORY NEWRELIC_PROFILER_LOG_DIRECTORY NEW_RELIC_LOG_DIRECTORY NEWRELIC_LOG_DIRECTORY)
+            local profiler_log="${profiler_dir:-${home}/logs}/NewRelic.Profiler.${pid}.log"
+            # The process start time in UTC, the time zone of the agent log timestamps
+            local elapsed=$(ps -o etimes= -p $pid 2>/dev/null | tr -d ' ')
+            local start_epoch=0
+            local started=""
+            if [[ -n "$elapsed" ]]; then
+              start_epoch=$(( $(date +%s) - elapsed ))
+              started=$(date -u -d "@${start_epoch}" '+%Y-%m-%d %H:%M:%S')
+            fi
+            local connected=0
+            local failed=0
+            local agent_log=""
+            local files=$(sudo find "$log_dir" -maxdepth 1 -name 'newrelic_agent_*.log' ! -name '*_audit.log' -newermt "@$(( start_epoch - 1 ))" 2>/dev/null)
+            # One file per line, so that a log directory with spaces works
+            local IFS=$'\n'
+            for f in $files; do
+              # Entries look like "2026-12-16 10:00:00,123 NewRelic   INFO: [pid: 1234, tid: 7] Agent fully connected."
+              # The timestamp starts 41 characters before "[pid:". Processes share a log file and their entries can end up
+              # on one line, so only keep the text from this process's "[pid:" up to the start of the next entry.
+              found=$(sudo awk -v p="[pid: ${pid}, " -v started="$started" '{
+                i = index($0, p)
+                if (i <= 41 || substr($0, i - 41, 19) < started) next
+                rest = substr($0, i)
+                j = index(substr(rest, 2), " NewRelic ")
+                if (j > 23) rest = substr(rest, 1, j - 23)
+                print rest
+              }' "$f" 2>/dev/null)
+              [[ -n "$found" ]] || continue
+              agent_log="$f"
+              echo "$found" | grep -qF "Agent fully connected." && connected=1
+              echo "$found" | grep -qF "Unable to connect to the New Relic service" && failed=1
+            done
+            if [[ "$connected" == "1" ]]; then
+              echo "  ${sn}: connected"
+              return
+            fi
+            pending=1
+            if [[ -z "$agent_log" ]]; then
+              echo "  ${sn}: not connected, the agent has not started in this process yet (it starts on the first instrumented request)"
+              echo "    Agent log: none written by this process in ${log_dir}"
+            elif [[ "$failed" == "1" ]]; then
+              echo "  ${sn}: not connected, the agent reported a connection error"
+              echo "    Agent log: ${agent_log}"
+            else
+              echo "  ${sn}: not connected yet"
+              echo "    Agent log: ${agent_log}"
+            fi
+            if [[ -f "$profiler_log" ]]; then
+              echo "    Profiler log: ${profiler_log}"
+            else
+              echo "    Profiler log: not found (${profiler_log}), the profiler may not have loaded"
+            fi
+          }
+
+          services=$(cat "{{.DOTNET_WORK_DIR}}/dotnet_services.txt")
+          report="{{.DOTNET_WORK_DIR}}/agent_status.txt"
+          deadline=$(( $(date +%s) + 90 ))
+          echo "Waiting up to 90 seconds for the .NET agent to connect"
+          # Each pass writes the status of every service. After the deadline, stop, keeping the last complete pass.
+          while :; do
+            pending=0
+            timed_out=0
+            : > "${report}.next"
+            for sn in $services; do
+              if [[ -s "$report" && $(date +%s) -ge $deadline ]]; then
+                timed_out=1
+                break
+              fi
+              check_service $sn >> "${report}.next"
+            done
+            if [[ "$timed_out" == "1" ]]; then
+              break
+            fi
+            mv "${report}.next" "$report"
+            if [[ "$pending" == "0" || $(date +%s) -ge $deadline ]]; then
+              break
+            fi
+            sleep 5
+          done
+
+          echo ".NET agent status:"
+          cat "$report"
 
     # Runs as a defer, so it prints nothing: the CLI reports the last output line as the failure reason.
     cleanup_temp_files:
