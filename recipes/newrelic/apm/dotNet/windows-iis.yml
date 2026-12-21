@@ -56,11 +56,13 @@ install:
         - task: verify_continue
         - task: assert_admin_perms
         - task: ensure_strong_crypto
-        - task: stop
-        - task: remove_any_previous
         - task: assert_required_powershell
         - task: download
         - task: verify_download
+        # Runs when this task exits, success or failure. Restarts IIS if a later step failed after stopping it.
+        - defer: { task: restore_iis_on_failure }
+        - task: stop
+        - task: remove_any_previous
         - task: install
         - task: configure
         - task: start
@@ -608,6 +610,36 @@ install:
             Write-Host -ForegroundColor Red "Failed to start IIS after multiple attempts. The New Relic .NET Agent was installed, but IIS may not be running. Please start IIS manually (iisreset /start) and verify your sites are running."
             exit 135 # failed to start IIS
           }
+          '
+
+    # Deferred by default, so it runs when the install ends, success or failure. If W3SVC is not running
+    # (a step after stop failed), starts IIS again so the sites do not stay down. It writes nothing unless the
+    # restart fails, because the CLI shows the last output line as the reason the install failed.
+    # Always exits 0; go-task ignores deferred errors and keeps the failing task's exit code.
+    restore_iis_on_failure:
+      cmds:
+        - |
+          powershell -command '
+          function Test-W3SVCRunning {
+            $svc = Get-Service W3SVC -ErrorAction SilentlyContinue
+            return ($svc -and $svc.Status -eq [System.ServiceProcess.ServiceControllerStatus]::Running)
+          }
+
+          if (Test-W3SVCRunning) { exit 0 }
+
+          $maxTries = 3
+          for ($tries = 1; $tries -le $maxTries; $tries++) {
+            iisreset /start 2>&1 | Out-Null
+            try {
+              (Get-Service W3SVC -ErrorAction Stop).WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Running, [TimeSpan]::FromSeconds(10))
+            }
+            catch { }
+            if (Test-W3SVCRunning) { exit 0 }
+            if ($tries -lt $maxTries) { Start-Sleep -s 2 }
+          }
+
+          [Console]::Error.WriteLine("The .NET Agent installation failed after stopping IIS, and IIS could not be restarted. Run iisreset /start to start your sites. The cause of the failure is earlier in the installer output.")
+          exit 0
           '
 
     # Runs newrelic.exe diagnose validate to confirm the agent is reporting data.
