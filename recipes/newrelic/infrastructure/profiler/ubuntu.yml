@@ -1,0 +1,291 @@
+# Visit our schema definition for additional information on this file format.
+# https://github.com/newrelic/open-install-library/blob/main/docs/recipe-spec/recipe-spec.md#schema-definition
+
+# ALPHA: The profiler binary is sourced from the OpenTelemetry Collector releases:
+# https://github.com/open-telemetry/opentelemetry-collector-releases
+
+name: profiler-installer
+displayName: New Relic eBPF Profiler (Alpha)
+description: Installs the New Relic eBPF CPU profiler alongside the NRDOT collector. The profiler exports OTLP profiles to the local NRDOT OTLP receiver (127.0.0.1:4317), which forwards them to New Relic.
+repository: https://github.com/newrelic/newrelic-ebpf-agent
+
+dependencies:
+  - nrdot-collector-ebpf-host
+
+installTargets:
+  - type: host
+    os: linux
+    platformFamily: debian
+    platformVersion: "(10|11|12)\\.*"
+  - type: host
+    os: linux
+    platform: ubuntu
+    platformVersion: "(18|20|22|24|26)\\.04"
+
+keywords:
+  - Profiler
+  - CPU
+  - OpenTelemetry
+  - eBPF
+  - Profiling
+  - Debian
+  - Ubuntu
+
+processMatch: []
+
+# validationNrql disabled: profiler reporter_interval is 60s so the first flush
+# happens after the CLI's validation window, always returning 0 and marking the
+# install incomplete. The profiler is working correctly if the service is active.
+# validationNrql: "SELECT count(*) FROM Profile FACET entity.name SINCE 10 minutes ago"
+
+preInstall:
+  discoveryMode:
+    - targeted
+
+install:
+  version: "3"
+  silent: true
+
+  vars:
+    IS_SYSTEMCTL:
+      sh: command -v systemctl | wc -l
+
+  tasks:
+    default:
+      cmds:
+        - task: assert_pre_req
+        - task: extract_profiler_binary
+        - task: write_profiler_config
+        - task: install_systemd_service
+        - task: enable_entity_endpoint
+        - task: start_profiler
+        - task: assert_profiler_status_ok
+
+    assert_pre_req:
+      cmds:
+        - |
+          if [ "$(id -u)" != "0" ]; then
+            echo "This newrelic install must be run under sudo or root" >&2
+            exit 3
+          fi
+        - |
+          if [ "{{.IS_SYSTEMCTL}}" -eq 0 ]; then
+            echo "systemd is required for the profiler service configuration." >&2
+            exit 131
+          fi
+        - |
+          # Verify NRDOT OTLP receiver is listening on localhost:4317 before proceeding.
+          MAX_RETRIES=10
+          TRIES=0
+          echo "Checking that the NRDOT OTLP receiver is listening on 127.0.0.1:4317..."
+          while [ $TRIES -lt $MAX_RETRIES ]; do
+            TRIES=$((TRIES + 1))
+            if ss -tlnp 2>/dev/null | grep -q '127.0.0.1:4317\|0\.0\.0\.0:4317'; then
+              echo "NRDOT OTLP receiver is ready."
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "" >&2
+          echo "ERROR: NRDOT OTLP receiver is not listening on port 4317." >&2
+          echo "Ensure nrdot-collector-ebpf-host is installed and running before installing the profiler." >&2
+          echo "" >&2
+          exit 1
+
+    extract_profiler_binary:
+      cmds:
+        - |
+          PROFILER_BIN="/usr/local/bin/newrelic-profiler"
+          GITHUB_REPO="open-telemetry/opentelemetry-collector-releases"
+
+          ARCH="amd64"
+          if [ "$(uname -m)" = "aarch64" ]; then
+            ARCH="arm64"
+          fi
+
+          # Resolve version: use PROFILER_VERSION env if set, otherwise default to 0.166.0.
+          VERSION="${PROFILER_VERSION:-0.166.0}"
+          # Strip leading 'v' for the asset filename.
+          VERSION_CLEAN="${VERSION#v}"
+
+          if [ -f "$PROFILER_BIN" ]; then
+            CURRENT=$("$PROFILER_BIN" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
+            if [ "$CURRENT" = "$VERSION_CLEAN" ]; then
+              echo "Profiler binary ${VERSION_CLEAN} already present at ${PROFILER_BIN}. Skipping."
+              exit 0
+            fi
+            echo "Upgrading profiler binary from ${CURRENT} to ${VERSION_CLEAN}."
+          fi
+
+          TARBALL="otelcol-ebpf-profiler_${VERSION_CLEAN}_linux_${ARCH}.tar.gz"
+          DOWNLOAD_URL="https://github.com/${GITHUB_REPO}/releases/download/v${VERSION_CLEAN}/${TARBALL}"
+          TMP_DIR=$(mktemp -d)
+
+          echo "Downloading profiler ${VERSION_CLEAN} (${ARCH}) from ${DOWNLOAD_URL}..."
+          if ! curl -fsSL -o "${TMP_DIR}/${TARBALL}" "$DOWNLOAD_URL"; then
+            echo "ERROR: Failed to download profiler tarball from ${DOWNLOAD_URL}." >&2
+            rm -rf "$TMP_DIR"
+            exit 1
+          fi
+
+          tar -xzf "${TMP_DIR}/${TARBALL}" -C "$TMP_DIR"
+          if [ ! -f "${TMP_DIR}/otelcol-ebpf-profiler" ]; then
+            echo "ERROR: otelcol-ebpf-profiler binary not found in tarball." >&2
+            rm -rf "$TMP_DIR"
+            exit 1
+          fi
+
+          mv "${TMP_DIR}/otelcol-ebpf-profiler" "$PROFILER_BIN"
+          chmod 755 "$PROFILER_BIN"
+          rm -rf "$TMP_DIR"
+          echo "Profiler binary ${VERSION_CLEAN} installed at ${PROFILER_BIN}"
+      silent: true
+
+    write_profiler_config:
+      cmds:
+        - |
+          PROFILER_CONFIG_DIR="/etc/newrelic-profiler"
+          PROFILER_CONFIG_FILE="${PROFILER_CONFIG_DIR}/config.yaml"
+          REPORTER_INTERVAL="${PROFILER_REPORTER_INTERVAL:-60s}"
+
+          mkdir -p "$PROFILER_CONFIG_DIR"
+
+          # Full config override: if PROFILER_CONFIG_FILE_PATH is set, use it directly.
+          if [[ -n "${PROFILER_CONFIG_FILE_PATH:-}" ]]; then
+            if [[ -f "$PROFILER_CONFIG_FILE_PATH" ]]; then
+              cp "$PROFILER_CONFIG_FILE_PATH" "$PROFILER_CONFIG_FILE"
+              chmod 644 "$PROFILER_CONFIG_FILE"
+              echo "Using custom profiler config from $PROFILER_CONFIG_FILE_PATH"
+              exit 0
+            else
+              echo "ERROR: Custom profiler config file not found: $PROFILER_CONFIG_FILE_PATH" >&2
+              exit 1
+            fi
+          fi
+
+          cat > "$PROFILER_CONFIG_FILE" <<YAML
+          # New Relic eBPF Profiler configuration.
+          # Profiles are exported to the local NRDOT OTLP receiver, which forwards them to New Relic.
+          receivers:
+            profiling:
+              reporter_interval: ${REPORTER_INTERVAL}
+          $(
+            # entityNameFilter: PROFILER_ENTITY_NAMES_FILTER is a comma-separated list of entity names
+            # to allow. Only processes matching these names will be profiled.
+            # Example: PROFILER_ENTITY_NAMES_FILTER="my-service,other-service"
+            if [[ -n "${PROFILER_ENTITY_NAMES_FILTER:-}" ]]; then
+              printf "    entity_names_filter:\n"
+              IFS=',' read -ra _NAMES <<< "$PROFILER_ENTITY_NAMES_FILTER"
+              for _name in "${_NAMES[@]}"; do
+                _name=$(printf '%s' "$_name" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+                printf "      - \"%s\"\n" "$_name"
+              done
+            fi
+            # receiverConfig: PROFILER_RECEIVER_CONFIG is a raw YAML string with additional keys
+            # to merge under the profiling receiver block. Use 4-space indentation.
+            # Example: PROFILER_RECEIVER_CONFIG="    sampling_ratio: 0.5"
+            if [[ -n "${PROFILER_RECEIVER_CONFIG:-}" ]]; then
+              printf "%s\n" "$PROFILER_RECEIVER_CONFIG"
+            fi
+          )
+          exporters:
+            otlp:
+              endpoint: 127.0.0.1:4317
+              tls:
+                insecure: true
+          service:
+            telemetry:
+              metrics:
+                level: none
+            pipelines:
+              profiles:
+                receivers: [profiling]
+                exporters: [otlp]
+          YAML
+
+          chmod 644 "$PROFILER_CONFIG_FILE"
+          echo "Profiler config written to ${PROFILER_CONFIG_FILE}"
+
+    install_systemd_service:
+      cmds:
+        - |
+          SERVICE_FILE="/etc/systemd/system/newrelic-profiler.service"
+
+          cat > "$SERVICE_FILE" <<EOU
+          [Unit]
+          Description=New Relic eBPF CPU Profiler
+          After=nrdot-collector.service
+          Wants=nrdot-collector.service
+
+          [Service]
+          ExecStart=/usr/local/bin/newrelic-profiler --config=/etc/newrelic-profiler/config.yaml --feature-gates=+service.profilesSupport
+          Restart=on-failure
+          RestartSec=5s
+          # Profiling every process requires elevated privileges.
+          User=root
+
+          [Install]
+          WantedBy=multi-user.target
+          EOU
+
+          chmod 644 "$SERVICE_FILE"
+          systemctl daemon-reload
+          echo "Systemd service installed at ${SERVICE_FILE}"
+
+    # nrserviceid in nrdot needs the eBPF agent's entity endpoint open on 127.0.0.1:9445
+    # to name profiler profiles. Enable it now that the profiler is being installed, then
+    # restart the agent so the port is bound before the profiler starts.
+    enable_entity_endpoint:
+      cmds:
+        - |
+          EBPF_AGENT_CONFIG="/etc/newrelic-ebpf-agent/newrelic-ebpf-agent.yaml"
+          if [ -f "$EBPF_AGENT_CONFIG" ]; then
+            sed -i 's/^\(\s*entityEndpointEnabled:\).*/\1 true/' "$EBPF_AGENT_CONFIG"
+            systemctl restart newrelic-ebpf-agent || true
+            echo "Enabled entity endpoint in eBPF agent config for profiler service naming"
+          else
+            echo "WARNING: eBPF agent config not found at ${EBPF_AGENT_CONFIG}; skipping entity endpoint enablement." >&2
+          fi
+
+    start_profiler:
+      cmds:
+        - |
+          if systemctl is-active --quiet "newrelic-profiler.service" 2>/dev/null; then
+            echo "newrelic-profiler is running. Restarting to apply new config..."
+            systemctl restart "newrelic-profiler.service"
+          else
+            echo "newrelic-profiler is not running. Enabling and starting..."
+            systemctl enable "newrelic-profiler.service"
+            systemctl start "newrelic-profiler.service"
+          fi
+          echo "newrelic-profiler service started and enabled."
+
+    assert_profiler_status_ok:
+      cmds:
+        - |
+          MAX_RETRIES=30
+          TRIES=0
+          echo "Waiting for newrelic-profiler to start..."
+          while [ $TRIES -lt $MAX_RETRIES ]; do
+            TRIES=$((TRIES + 1))
+            if systemctl is-active --quiet "newrelic-profiler.service"; then
+              echo "newrelic-profiler is running."
+              exit 0
+            fi
+            sleep 2
+          done
+
+          echo "newrelic-profiler has not started after installation." >&2
+          if [ "{{.IS_SYSTEMCTL}}" -gt 0 ]; then
+            journalctl -u "newrelic-profiler.service" --no-pager --lines=20
+          fi
+          exit 31
+
+postInstall:
+  info: |2
+      Profiler config:  /etc/newrelic-profiler/config.yaml
+      Profiler binary:  /usr/local/bin/newrelic-profiler
+      Service status:   systemctl status newrelic-profiler
+      Data flows to NRDOT: 127.0.0.1:4317 -> New Relic
+
+      NOTE: This is an alpha feature using an internal New Relic registry image.
