@@ -46,11 +46,13 @@ install:
         - task: check_legacy_version
         - task: validate_inputs
         - task: create_config
+        - task: enable_entity_endpoint_if_nrdot
         - task: update_apt
         - task: add_gpg_key
         - task: add_nr_source
         - task: update_apt_nr_source
         - task: install_ebpf_agent
+        - task: start_ebpf_agent
         - task: disable_service_for_agent_control
 
     assert_pre_req:
@@ -133,6 +135,16 @@ install:
             fi
           else
             echo "Directory /px already exists. Continuing with installation."
+          fi
+        - |
+          in_use=$(ss -tlnp 2>/dev/null | grep ":9445 " || true)
+          if [ -n "$in_use" ] && ! echo "$in_use" | grep -q "newrelic-ebpf-agent"; then
+            echo ""
+            echo -e "\e[31mERROR:\e[0m Port 9445 (eBPF agent entity endpoint) is already in use by another process." >&2
+            echo "Free this port before retrying the installation." >&2
+            echo "  ss -tlnp | grep ':9445 '" >&2
+            echo ""
+            exit 1
           fi
 
     check_legacy_version:
@@ -234,6 +246,25 @@ install:
               exit 1
           }
 
+          install_from_local_package() {
+            if [[ -n "$LOCAL_PACKAGE_PATH" ]]; then
+                echo "Local Debian package path provided: $LOCAL_PACKAGE_PATH"
+                if [[ -f "$LOCAL_PACKAGE_PATH" ]]; then
+                    echo "Installing the provided Debian package..."
+                    apt-get install -y "$LOCAL_PACKAGE_PATH" || {
+                        echo "Resolving missing dependencies for the Debian package..."
+                        apt-get update -y || log_error_and_exit "Failed to perform apt-get update."
+                        apt-get install -f -y || log_error_and_exit "Failed to resolve dependencies for the Debian package."
+                        apt-get install -y "$LOCAL_PACKAGE_PATH" || log_error_and_exit "Failed to install local Debian package after resolving dependencies."
+                    }
+                    echo "Debian package and its dependencies installed successfully."
+                    exit 0
+                else
+                    log_error_and_exit "The provided path does not point to a valid file: $LOCAL_PACKAGE_PATH"
+                fi
+            fi
+          }
+
           # Handle custom config file path
           if [[ -n "${CONFIG_FILE_PATH:-}" ]]; then
             if [[ -f "$CONFIG_FILE_PATH" ]]; then
@@ -246,6 +277,7 @@ install:
                 echo "Symbolic link created successfully."
               fi
               echo "Configuration file ready at $CONFIG_FILE"
+              install_from_local_package
             else
               log_error_and_exit "Custom configuration file $CONFIG_FILE_PATH does not exist."
             fi
@@ -261,11 +293,6 @@ install:
           LOG_FILE_PATH="${NEW_RELIC_LOG_FILE_PATH:-/var/log/newrelic-ebpf-agent}"
 
           # Create the YAML configuration file
-          # Create the file readable by root only: it holds the license key. A file that already
-          # exists keeps its mode, so existing installs are not changed.
-          if [ ! -e "$CONFIG_FILE" ]; then
-            touch "$CONFIG_FILE" && chmod 600 "$CONFIG_FILE" || log_error_and_exit "Failed to create $CONFIG_FILE."
-          fi
           tee "$CONFIG_FILE" > /dev/null << EOS
           # eBPF Agent Configuration File (YAML format)
           # Documentation: https://github.com/newrelic/newrelic-ebpf-agent
@@ -283,6 +310,11 @@ install:
           customOtlpEndpointTlsEnabled: true
           # -- Path to custom certificates for OTLP endpoint TLS.
           customOtlpEndpointTlsCertPath: ""
+          # -- Endpoint for agent/entity metadata reporting. If empty, resolves from region, independently of otlpEndpoint.
+          metadataEndpoint: ""
+          # -- CA cert for the metadata endpoint's own TLS. Independent of
+          # customOtlpEndpointTlsCertPath; if empty, uses the embedded bundle.
+          metadataTlsCertPath: ""
           # -- HTTP/HTTPS proxy configuration for OTLP endpoint
           # Allows routing telemetry data through corporate proxies
           otlpProxy:
@@ -299,6 +331,22 @@ install:
             # -- Alternative: Complete proxy URL (overrides individual settings above)
             # Format: http://[user:pass@]host:port
             url: "${NEW_RELIC_PROXY_URL:-}"
+          # -- HTTP/HTTPS proxy for agent/entity metadata reporting.
+          # Independent of otlpProxy: use when metadata and OTLP telemetry must route through different proxies.
+          metadataProxy:
+            # -- Proxy hostname (e.g., proxy.example.com). If empty, no proxy is used.
+            host: ""
+            # -- Proxy port. Required when host is set.
+            port: ""
+            # -- Proxy URL scheme: http or https (default: http)
+            scheme: "http"
+            # -- Username for proxy Basic Authentication (optional).
+            user: ""
+            # -- Password for proxy Basic Authentication (optional).
+            password: ""
+            # -- Alternative: Complete proxy URL (overrides individual settings above).
+            # Format: http://[user:pass@]host:port
+            url: ""
           # -- To configure the log level in increasing order of verboseness.
           # -- OFF, FATAL, ERROR, WARNING, INFO, DEBUG
           logLevel: "INFO"
@@ -314,6 +362,12 @@ install:
           # This is useful when auto discovery of distribution linux headers
           # path fails.
           distroKernelHeadersPath: ""
+          # -- OTLP receiver in the embedded agent collector. Disabled here because
+          # the eBPF agent routes through the nrdot OTLP receiver (127.0.0.1:4317)
+          # instead. Explicitly set to false so the embedded collector does not bind
+          # 4317 and conflict with nrdot.
+          otlpReceiver:
+            enabled: false
           # -- Enable APM data reporting. When enabled, the agent collects
           # and reports application performance monitoring data.
           # Controls APM data reporting. Accepted values: 'true' (always send),
@@ -326,11 +380,30 @@ install:
           # Accepted values: 'true' (always send), 'false' (never send)
           # and 'auto'
           reportNetworkMetrics: "${REPORT_NETWORK_METRICS:-auto}"
+          # -- Enable host-wide network metrics reporting. When enabled, the agent
+          # collects and reports network metrics at the host level.
+          # Accepted values: 'true' (enable), 'false' (disable)
+          reportHostWideNetworkMetrics: "${REPORT_HOST_WIDE_NETWORK_METRICS:-false}"
           # -- Enable log reporting. When enabled, the agent
           # collects and reports logs. Controls log reporting.
           # Accepted values: 'true' (always send), 'false' (never send)
           # and 'auto' (send only when APM is not attached)
           reportLogs: "${REPORT_LOGS:-auto}"
+          # -- Enable infrastructure metrics reporting. When enabled, the agent
+          # collects and reports host/infrastructure metrics (system.*/host.*).
+          # Accepted values: 'true' (always send), 'false' (never send),
+          # 'auto' (send only when an INFRA agent is not attached)
+          reportInfra: "${REPORT_INFRA:-auto}"
+          # -- Expose the entity endpoint on 127.0.0.1:9445 (/v1/entities). Required by
+          # nrserviceid in e-nrdot-collector for APM deduplication and profiler service
+          # naming. Disabled by default; enabled automatically when nrdot-collector-ebpf-host
+          # is installed.
+          entityEndpointEnabled: ${ENTITY_ENDPOINT_ENABLED:-false}
+          # -- Distributed-trace context propagation mode.
+          # Accepted values: disabled | headers | tcp | headers,tcp | all
+          # headers: HTTP/1 W3C traceparent injection (needs CAP_NET_ADMIN; Go/Java writers also need CAP_SYS_ADMIN).
+          # all: enables both headers and tcp. Features the host cannot support are silently downgraded.
+          dtPropagation: ${DT_PROPAGATION:-all}
           # -- Enable high security mode. When enabled, forces the strictest data-capture
           # settings across monitored features (stage 1: forces ai_monitoring.genAICaptureMessageContent off)
           highSecurityMode: ${HIGH_SECURITY_MODE:-false}
@@ -344,7 +417,7 @@ install:
             # 'auto' (send only when neither APM nor OTel agent is attached)
             enabled: ${AI_MONITORING_ENABLED:-false}
             # samplingLatency represents the sampling latency threshold for the spans to export.
-            # Options: p1, p10, p50, p90, p99.
+            # Options: any percentile from p0 to p99 (e.g., p0, p1, p5, p10, p50, p90, p99).
             samplingLatency: "${AI_MONITORING_SAMPLING_LATENCY:-p50}"
             # -- samplingErrorRate represents the error rate threshold
             # for an HTTP route where surpassing it would mean the
@@ -383,6 +456,13 @@ install:
           #   cluster: "prod-cluster"
           #   environment: "production"
           entityLabels: {}
+
+          # -- Process metrics (process-stats) cadence tuning.
+          processStats:
+            # -- When low data mode is enabled, run the process-stats script every this many seconds
+            # instead of the default 15s. Rounded down to a multiple of 15s; values <30 fall back to 15s.
+            # Ignored when low data mode is off.
+            lowDataModeIntervalSeconds: ${PROCESS_STATS_LOW_DATA_MODE_INTERVAL:-60}
 
           # -- All data drop filters configuration
           # Configure filters to drop all types of data (Network Metrics and APM data) based on config provided
@@ -430,68 +510,20 @@ install:
             applicationLogReporting:
               # -- Enable log collection from entities matching the filters below
               enabled: ${APPLICATION_LOG_REPORTING_ENABLED:-true}
-              # -- Regex to match log file path to include for entity log reporting and by default STD streams are included.
-              fileRegex: '.*\.log$'
-              # -- Regex to match entity names to keep logs from stdout and stderr
-              # By default forwards logs for all entities
-              keepStdStreamEntityRegex: ".*"
-              # -- Regex to match entity names to keep logs from log files
-              # By default forwards logs for all entities
-              keepFileEntityRegex: ".*"
+              # -- Regex to match log file names to include
+              fileRegex: ".*.log$"
               # -- Minimum log level to report (e.g., TRACE, DEBUG, INFO, WARN, ERROR). Default: INFO
               logLevelThreshold: "${APPLICATION_LOG_LEVEL_THRESHOLD:-INFO}"
-              # -- Application log events are collected up to the configured amount. Afterwards, events are sampled to maintain an even distribution across the harvest cycle. Default is 10000. Setting to 0 will disable.
+              # -- Maximum number of log samples to collect per minute from an entity.
+              # The internal maxSamplesStored is calculated proportionally based on the harvest cycle (5 seconds):
+              # maxSamplesStored = maxSamplesPerMinute / (60 / 5) = maxSamplesPerMinute / 12
+              # For the default value of 10000, this results in ~833 samples stored per harvest cycle.
+              # Once this limit is reached, events are sampled to maintain an even distribution across the harvest cycle.
               maxSamplesPerMinute: 10000
-
-            # -- Receive logs over TCP/UDP/HTTP without a separate collector (e.g., OTel, Fluent Bit).
-            # Address formats: ":<port>" (all interfaces), "<name>:<port>" (DNS/Kubernetes Service, resolved at start), or "<ip>:<port>" (that IP only).
-            # TCP/HTTP support optional TLS (\`certFile\` + \`keyFile\`); add \`clientCAFile\` for mTLS. UDP has no TLS.
-            tcpLogReporting:
-              # -- Enable the TCP log listeners. A connection idle for 60 s is closed; the idle timer restarts only
-              # after each 64 bytes received, so a sender that writes less than that per minute (e.g. a heartbeat) is disconnected and must reconnect.
-              enabled: false
-              # -- Max concurrent TCP connections, shared by all TCP addresses. At the cap, a new connection is accepted
-              # and the stalest one is closed.
-              maxConnections: 256
-              addresses: []
-              # - address: ":5170"     # binds to all addresses for fluentbit
-              # - address: ":6514"     # binds to all addresses for coralogix
-              # - address: "<IP>/<ServiceName>/<DNS>:<port>"    # If the listener is deployment at the specific IP/ServiceName/Domain
-              # - address: ":<port>"     # with TLS on
-              #   tls:
-              #     enabled: true
-              #     certFile: /etc/nr-ebpf/tls/syslog.crt
-              #     keyFile: /etc/nr-ebpf/tls/syslog.key
-              #     clientCAFile: /etc/nr-ebpf/tls/ca.crt   # optional: require client certificates (mTLS)
-            httpLogReporting:
-              # -- Enable the HTTP log listeners. Extracts the log payload from the body of any HTTP/1.x request that has a
-              # Content-Length; chunked Transfer-Encoding is unsupported. Address binding, TLS, and idle timeouts match TCP behavior.
-              enabled: false
-              # -- Max concurrent HTTP connections, shared by all HTTP addresses, separate from the TCP cap.
-              # At the cap, a new connection is accepted and the stalest one is closed.
-              maxConnections: 256
-              addresses: []
-              # - address: ":80"     # binds to all addresses for fluentbit
-              # - address: "<IP>/<ServiceName>/<DNS>:<port>"    # If the listener is deployment at the specific IP/ServiceName/Domain
-              # - address: ":<port>"     # with TLS on
-              #   tls:
-              #     enabled: true
-              #     certFile: /etc/nr-ebpf/tls/syslog.crt
-              #     keyFile: /etc/nr-ebpf/tls/syslog.key
-              #     clientCAFile: /etc/nr-ebpf/tls/ca.crt   # optional: require client certificates (mTLS)
-            udpLogReporting:
-              # -- Enable the UDP log listeners. Binds one connectionless socket per address with no concurrency limit, discarding datagrams upon receipt.
-              enabled: false
-              addresses: []
-              # - address: ":5170"     # binds to all addresses for fluentbit
-              # - address: ":5140"     # binds to all addresses for corologics
-
-            # -- Capture logs written to the local syslog socket.
-            syslogLogReporting:
-              enabled: false
-            # -- Capture logs written to the systemd journal.
-            journaldLogReporting:
-              enabled: false
+              # -- Regex to match entity names to keep logs from stdout and stderr
+              keepStdStreamEntityRegex: ".*"
+              # -- Regex to match entity names to keep logs from log files
+              keepFileEntityRegex: ".*"
 
           # -- The source connectors (and data export scripts) to enable.
           # Note that socket_tracer tracks http, mysql, redis, mongodb, amqp, cassandra, dns, and postgresql
@@ -587,16 +619,18 @@ install:
                 samplingLatency: "p50"
             websocket:
               enabled: true
-              # Reports local_port / server.port on INCOMING (server-side) WebSocket metrics.
-              # Off by default: adds one series per listener, which explodes when a process listens on many ports.
+              # -- Reports local_port / server.port on INCOMING (server-side) WebSocket metrics.
+              # Off by default: adds one series per listener port.
               includeServerLocalPort: false
-              # Reports remote_port / server.port on OUTGOING (client-side) WebSocket metrics.
-              # Off by default: adds one series per upstream port, which explodes with many upstreams.
+              # -- Reports remote_port / server.port on OUTGOING (client-side) WebSocket metrics.
+              # Off by default: adds one series per upstream port.
               includeClientRemotePort: false
 
           EOS
 
           echo "YAML configuration file created successfully at $CONFIG_FILE"
+
+          install_from_local_package
 
     update_apt:
       cmds:
@@ -648,33 +682,63 @@ install:
       ignore_error: true
 
     install_ebpf_agent:
+      status:
+        - |
+          if dpkg -l | grep -q "^ii.*newrelic-ebpf-agent"; then
+            echo "newrelic-ebpf-agent is already installed. Skipping."
+            exit 0
+          fi
+          exit 1
       cmds:
         - |
-          export DEBIAN_FRONTEND=noninteractive
-          OPTIONS="-o DPkg::Lock::Timeout=60"
+          LOCAL_DEB="/tmp/newrelic-ebpf-agent.deb"
 
-          # Install the eBPF agent package
-          apt-get $OPTIONS install -yq --no-install-recommends newrelic-ebpf-agent || {
-            # apt returned non-zero - check if eBPF agent was actually installed despite the error.
-            # dpkg exits non-zero when any package fails to configure, even ones unrelated to the
-            # eBPF agent (e.g. a broken nginx whose post-install script fails to bind its port).
+          if [ ! -f "$LOCAL_DEB" ]; then
+            echo "" >&2
+            echo -e "\e[31mERROR:\e[0m Local package not found at ${LOCAL_DEB}." >&2
+            echo "Please stage the eBPF agent package at ${LOCAL_DEB} before running this recipe." >&2
+            echo "" >&2
+            exit 1
+          fi
+
+          echo "Installing eBPF agent from local package: ${LOCAL_DEB}"
+          echo "NOTE: Using pre-staged local package — public apt repo is NOT used."
+          DEBIAN_FRONTEND=noninteractive dpkg -i "$LOCAL_DEB"
+          if [ $? -ne 0 ]; then
+            echo "dpkg install failed, attempting to fix broken dependencies..."
+            apt-get install -f -y
             if ! dpkg -l | grep -q "^ii.*newrelic-ebpf-agent"; then
-              echo "Attempting to configure the packages again"
-              dpkg --configure -a 2>/dev/null || true
-              apt-get $OPTIONS install -f -yq 2>/dev/null || true
-              if ! dpkg -l | grep -q "^ii.*newrelic-ebpf-agent"; then
-                echo ""
-                echo -e "\e[31mERROR:\e[0m newrelic-ebpf-agent installation failed. Aborting installation."
-                echo ""
-                exit 1
-              fi
+              echo -e "\e[31mERROR:\e[0m newrelic-ebpf-agent installation failed." >&2
+              exit 1
             fi
-          }
-
+          fi
           echo "eBPF agent package installed successfully."
-
       silent: true
     
+    # If nrdot-collector-ebpf-host is already installed, its nrserviceid extension requires the
+    # entity endpoint to be open. Enable it in the config written by create_config so the agent
+    # starts with the endpoint active — no restart needed since the agent hasn't started yet.
+    enable_entity_endpoint_if_nrdot:
+      cmds:
+        - |
+          EBPF_AGENT_CONFIG="/etc/newrelic-ebpf-agent/newrelic-ebpf-agent.yaml"
+          if systemctl is-enabled e-nrdot-collector 2>/dev/null | grep -q "enabled"; then
+            sed -i 's/^\(\s*entityEndpointEnabled:\).*/\1 true/' "$EBPF_AGENT_CONFIG"
+            echo "nrdot-collector-ebpf-host is installed: enabled entity endpoint in eBPF agent config for nrserviceid"
+          else
+            echo "nrdot-collector-ebpf-host not detected: entity endpoint left at configured default"
+          fi
+
+    # Ensure the service is enabled and running regardless of prior state.
+    # The deb postinstall enables it on first install but not on reinstall/update when the
+    # package is already present and apt-get is a no-op.
+    start_ebpf_agent:
+      cmds:
+        - |
+          sudo systemctl enable newrelic-ebpf-agent
+          sudo systemctl start newrelic-ebpf-agent || true
+      silent: true
+
     # When the eBPF agent is installed alongside Agent Control, the default services are disabled
     # and the binary execution is orchestrated by Agent Control
     disable_service_for_agent_control:
